@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     )
 
     log_level: str = "INFO"
+    name: str = "Assistant"
     asr_model: Literal["tiny", "base", "small"] = "tiny"
     asr_beam_size: int = Field(default=1, ge=1, le=5)
     tts_lang: str = "a"

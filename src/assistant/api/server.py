@@ -58,6 +58,7 @@ class ChatRequest(BaseModel):
     text: str = Field(min_length=1, max_length=1000)
     include_audio: bool = True
     session_id: str = Field(default="default", min_length=1, max_length=64)
+    language_mode: str = Field(default="auto", pattern="^(auto|english|tamil|thanglish)$")
 
 
 class TurnResponse(BaseModel):
@@ -155,18 +156,26 @@ def _transcribe_upload_bytes(
     asr: ASRProtocol,
     audio_bytes: bytes,
     suffix: str,
+    *,
+    language_mode: str = "auto",
 ) -> tuple[str, str]:
     transcribe_array = getattr(asr, "transcribe_array", None)
     if suffix == ".wav" and callable(transcribe_array):
         try:
             samples, sample_rate = sf.read(io.BytesIO(audio_bytes), dtype="float32")
-            return transcribe_array(samples, int(sample_rate))
+            try:
+                return transcribe_array(samples, int(sample_rate), language_mode=language_mode)
+            except TypeError:
+                return transcribe_array(samples, int(sample_rate))
         except Exception:
             pass
     with tempfile.TemporaryDirectory(prefix="assistant_api_audio_") as tmp_dir:
         tmp_path = Path(tmp_dir) / f"input{suffix}"
         tmp_path.write_bytes(audio_bytes)
-        return asr.transcribe_file(tmp_path)
+        try:
+            return asr.transcribe_file(tmp_path, language_mode=language_mode)  # type: ignore[call-arg]
+        except TypeError:
+            return asr.transcribe_file(tmp_path)
 
 
 def _build_turn_response(
@@ -176,8 +185,14 @@ def _build_turn_response(
     include_audio: bool,
     router: ActionRouter,
     tts: TTSProtocol,
+    *,
+    language_mode: str = "auto",
 ) -> TurnResponse:
-    resolution = router.resolve(transcript, session_id=session_id)
+    resolution = router.resolve(
+        transcript,
+        session_id=session_id,
+        language_mode=language_mode,
+    )
     audio_b64: str | None = None
     if include_audio and resolution.reply:
         wav_bytes = tts.synthesize_wav_bytes(resolution.reply)
@@ -207,6 +222,10 @@ def _register_voice_routes(
     @app.post("/api/v1/asr", dependencies=[auth_dep])
     async def transcribe_audio(
         file: Annotated[UploadFile, File(...)],
+        language_mode: Annotated[
+            str,
+            Query(pattern="^(auto|english|tamil|thanglish)$"),
+        ] = "auto",
     ) -> ASRResponse:
         """Transcribe an uploaded audio file into text."""
         audio_bytes = await _read_bounded_upload(file, cfg.api_max_audio_bytes)
@@ -216,6 +235,7 @@ def _register_voice_routes(
             get_asr_service(),
             audio_bytes,
             suffix,
+            language_mode=language_mode,
         )
         return ASRResponse(text=text, language=language)
 
@@ -238,6 +258,10 @@ def _register_voice_routes(
         file: Annotated[UploadFile, File(...)],
         include_audio: Annotated[bool, Query()] = True,
         session_id: Annotated[str, Query(min_length=1, max_length=64)] = "default",
+        language_mode: Annotated[
+            str,
+            Query(pattern="^(auto|english|tamil|thanglish)$"),
+        ] = "auto",
     ) -> TurnResponse:
         """Run a complete mobile voice turn: ASR -> Router/Brain -> optional TTS."""
         t0 = time.perf_counter()
@@ -249,6 +273,7 @@ def _register_voice_routes(
                 get_asr_service(),
                 audio_bytes,
                 suffix,
+                language_mode=language_mode,
             )
             return _build_turn_response(
                 transcript,
@@ -257,6 +282,7 @@ def _register_voice_routes(
                 include_audio,
                 get_router_service(),
                 get_tts_service(),
+                language_mode=language_mode,
             )
 
         result = await asyncio.to_thread(_run_turn)
@@ -274,13 +300,15 @@ def _register_voice_routes(
         """Run a text turn through Router/Brain and optional TTS."""
         t0 = time.perf_counter()
         result = await asyncio.to_thread(
-            _build_turn_response,
-            payload.text,
-            "en",
-            payload.session_id,
-            payload.include_audio,
-            get_router_service(),
-            get_tts_service(),
+            lambda: _build_turn_response(
+                payload.text,
+                "ta" if payload.language_mode == "tamil" else "en",
+                payload.session_id,
+                payload.include_audio,
+                get_router_service(),
+                get_tts_service(),
+                language_mode=payload.language_mode,
+            )
         )
         logger.info(
             "api_chat_completed",
@@ -630,6 +658,8 @@ def create_app(
         """Return server health status for monitoring and reverse proxies."""
         return {
             "status": "ok",
+            "assistant_name": cfg.name,
+            "allowed_languages": ["auto", "english", "tamil", "thanglish"],
             "asr_loaded": container.asr is not None,
             "tts_loaded": container.tts is not None,
             "llm_provider": cfg.llm_provider,

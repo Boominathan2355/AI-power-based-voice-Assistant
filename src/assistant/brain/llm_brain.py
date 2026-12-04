@@ -22,7 +22,9 @@ _DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 _GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 DYNAMIC_ACTION_INSTRUCTIONS = (
-    "You are a helpful, concise voice assistant with conversation memory. "
+    "You are {assistant_name}, a helpful, concise voice assistant with conversation memory. "
+    "Only understand and respond in English, Tamil, or Thanglish (Tamil written in English letters). "
+    "If asked to use another language, politely state that only English, Tamil, and Thanglish are supported. "
     "For normal questions or conversation, reply in 1 to 2 short spoken sentences "
     "without markdown or bullet points. "
     "If the user asks you to perform a device or organizer action, respond ONLY with a single "
@@ -315,10 +317,11 @@ def get_brain(settings: Settings) -> LLMBrain | None:
     """Build an LLMBrain from settings, or return None when llm_provider is 'none'."""
     if settings.llm_provider == "none":
         return None
+    instructions = DYNAMIC_ACTION_INSTRUCTIONS.format(assistant_name=settings.name)
     system_prompt = (
-        f"{settings.llm_system_prompt}\n\n{DYNAMIC_ACTION_INSTRUCTIONS}"
+        f"{settings.llm_system_prompt}\n\n{instructions}"
         if settings.llm_system_prompt
-        else DYNAMIC_ACTION_INSTRUCTIONS
+        else instructions
     )
     return LLMBrain(
         provider=settings.llm_provider,

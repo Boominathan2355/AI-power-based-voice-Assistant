@@ -1,6 +1,7 @@
 import { Audio } from "expo-av";
 import { Alert, Linking } from "react-native";
 import type { AssistantAction } from "../types";
+import { scheduleReminderNotification } from "./notificationService";
 
 export interface ActionExecutionOptions {
   serverUrl?: string;
@@ -90,10 +91,11 @@ async function handleNavigateAction(action: AssistantAction): Promise<void> {
   await Linking.openURL(`https://www.google.com/maps/search/?api=1&query=${query}`);
 }
 
-function handleReminderAlert(action: AssistantAction): void {
+async function handleReminderAlert(action: AssistantAction): Promise<void> {
   if (!action.title) return;
+  await scheduleReminderNotification(action.title, action.due_at);
   const dueLabel = action.due_at ? new Date(action.due_at).toLocaleTimeString() : "soon";
-  Alert.alert("Reminder Saved", `${action.title} (${dueLabel})`);
+  Alert.alert("Reminder Scheduled", `${action.title} (${dueLabel})`);
 }
 
 export async function executeDeviceAction(
@@ -108,6 +110,7 @@ export async function executeDeviceAction(
     sms: () => handleSmsAction(action),
     play_music: () => playMusicAction(action, options),
     navigate: () => handleNavigateAction(action),
+    schedule_reminder: () => handleReminderAlert(action),
   };
 
   const handler = asyncHandlers[action.type];
@@ -118,11 +121,6 @@ export async function executeDeviceAction(
 
   if (action.type === "set_timer" && action.seconds) {
     options?.onSetTimer?.(action.seconds, action.label || "Timer");
-    return;
-  }
-
-  if (action.type === "schedule_reminder") {
-    handleReminderAlert(action);
   }
 }
 

@@ -2,24 +2,41 @@ import React, { useState } from "react";
 import { ActivityIndicator, FlatList, Pressable, Text, TextInput, View } from "react-native";
 
 import { styles } from "../styles";
-import type { ConversationEntry } from "../types";
+import type { ConversationEntry, LanguageMode } from "../types";
 
 export type VoiceState = "idle" | "recording" | "processing" | "speaking";
 
-function getMicLabel(voiceState: VoiceState): string {
-  if (voiceState === "recording") return "Tap to Stop";
+const LANGUAGE_LABELS: Record<LanguageMode, string> = {
+  auto: "Auto",
+  english: "English",
+  tamil: "Tamil",
+  thanglish: "Thanglish",
+};
+
+function getMicLabel(voiceState: VoiceState, liveMode: boolean): string {
+  if (voiceState === "recording") {
+    return liveMode ? "Listening Live (Tap to Pause)" : "Tap to Stop";
+  }
   if (voiceState === "processing") return "Thinking...";
   if (voiceState === "speaking") return "Speaking...";
-  return "Tap to Speak";
+  return liveMode ? "Tap to Start Live" : "Tap to Speak";
 }
 
 export function VoiceTab(
   props: Readonly<{
+    assistantName: string;
     history: ConversationEntry[];
     voiceState: VoiceState;
+    liveMode: boolean;
+    audioLevel: number;
+    speakingText: string | null;
+    allowedLanguages: readonly LanguageMode[];
+    languageMode: LanguageMode;
+    onSelectLanguage: (mode: LanguageMode) => void;
+    onToggleLiveMode: () => void;
     onMicPress: () => void;
     onSendText: (text: string) => void;
-    onReplay: (audioBase64: string) => void;
+    onReplay: (audioBase64: string, replyText: string) => void;
   }>
 ) {
   const [draftText, setDraftText] = useState("");
@@ -32,17 +49,36 @@ export function VoiceTab(
     props.onSendText(clean);
   }
 
+  const meterWidthPct = `${Math.round(Math.max(0.06, props.audioLevel) * 100)}%` as const;
+
+  let liveUserStatus: string | null = null;
+  if (props.voiceState === "recording") {
+    liveUserStatus = props.audioLevel > 0.25 ? "Speaking..." : "Listening for your voice...";
+  } else if (props.voiceState === "processing") {
+    liveUserStatus = "Transcribing & thinking...";
+  }
+
   return (
     <>
       <FlatList
         data={props.history}
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.listContent}
+        ListHeaderComponent={
+          liveUserStatus ? (
+            <View style={styles.turnGroup}>
+              <View style={styles.userBubble}>
+                <Text style={styles.userBubbleLabel}>You (live)</Text>
+                <Text style={styles.userBubbleText}>{liveUserStatus}</Text>
+              </View>
+            </View>
+          ) : null
+        }
         ListEmptyComponent={
           <View style={styles.emptyState}>
             <Text style={styles.emptyTitle}>Ready to listen</Text>
             <Text style={styles.emptyText}>
-              Tap the mic to speak, or type below. Your spoken words appear on the right and replies on the left.
+              Turn on Live Mode for hands-free speaking (auto-sends when you pause), or tap the mic.
             </Text>
           </View>
         }
@@ -61,7 +97,7 @@ export function VoiceTab(
               {item.audioBase64 ? (
                 <Pressable
                   style={styles.replayBtn}
-                  onPress={() => props.onReplay(item.audioBase64!)}
+                  onPress={() => props.onReplay(item.audioBase64!, item.reply)}
                 >
                   <Text style={styles.replayText}>Replay Audio</Text>
                 </Pressable>
@@ -71,7 +107,51 @@ export function VoiceTab(
         )}
       />
 
+      {props.voiceState === "speaking" && props.speakingText ? (
+        <View style={styles.liveBanner}>
+          <Text style={styles.liveBannerLabel}>{props.assistantName} is speaking</Text>
+          <Text style={styles.liveBannerText}>{props.speakingText}</Text>
+        </View>
+      ) : null}
+
       <View style={styles.micFooter}>
+        <View style={styles.liveRow}>
+          {props.allowedLanguages.map((mode) => (
+            <Pressable
+              key={mode}
+              style={[
+                styles.liveToggle,
+                { flex: 1, alignItems: "center", paddingHorizontal: 4 },
+                props.languageMode === mode && styles.liveToggleOn,
+              ]}
+              onPress={() => props.onSelectLanguage(mode)}
+            >
+              <Text style={styles.liveToggleText} numberOfLines={1}>
+                {LANGUAGE_LABELS[mode]}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+
+        <View style={styles.liveRow}>
+          <Pressable
+            style={[styles.liveToggle, props.liveMode && styles.liveToggleOn]}
+            onPress={props.onToggleLiveMode}
+          >
+            <Text style={styles.liveToggleText}>
+              {props.liveMode ? "Live: ON" : "Live: OFF"}
+            </Text>
+          </Pressable>
+          <View style={styles.meterTrack}>
+            <View
+              style={[
+                styles.meterFill,
+                { width: props.voiceState === "recording" ? meterWidthPct : "0%" },
+              ]}
+            />
+          </View>
+        </View>
+
         <View style={styles.composerRow}>
           <TextInput
             style={styles.composerInput}
@@ -104,7 +184,7 @@ export function VoiceTab(
           {props.voiceState === "processing" ? (
             <ActivityIndicator color="#fff" size="small" />
           ) : null}
-          <Text style={styles.micText}>{getMicLabel(props.voiceState)}</Text>
+          <Text style={styles.micText}>{getMicLabel(props.voiceState, props.liveMode)}</Text>
         </Pressable>
       </View>
     </>

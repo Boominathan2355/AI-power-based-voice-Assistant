@@ -6,8 +6,10 @@ import { styles } from "../styles";
 export function SettingsModal(
   props: Readonly<{
     visible: boolean;
+    draftName: string;
     draftUrl: string;
     draftKey: string;
+    onChangeName: (val: string) => void;
     onChangeUrl: (val: string) => void;
     onChangeKey: (val: string) => void;
     onClearMemory: () => void;
@@ -19,7 +21,16 @@ export function SettingsModal(
     <Modal visible={props.visible} animationType="slide" transparent>
       <View style={styles.modalBackdrop}>
         <View style={styles.modalCard}>
-          <Text style={styles.modalTitle}>Server Settings</Text>
+          <Text style={styles.modalTitle}>Assistant & Server Settings</Text>
+
+          <Text style={styles.label}>Assistant Name</Text>
+          <TextInput
+            style={styles.input}
+            value={props.draftName}
+            onChangeText={props.onChangeName}
+            placeholder="e.g. Jarvis, Nova, Buddy"
+            placeholderTextColor="#666"
+          />
 
           <Text style={styles.label}>Intabox Server URL</Text>
           <TextInput

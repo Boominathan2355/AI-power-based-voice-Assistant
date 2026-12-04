@@ -4,8 +4,14 @@
     "slug": "voice-assistant-mobile",
     "version": "0.1.0",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
     "newArchEnabled": false,
+    "splash": {
+      "image": "./assets/icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0d1117"
+    },
     "ios": {
       "bundleIdentifier": "com.boominathan.voiceassistant",
       "supportsTablet": true,
@@ -15,8 +21,13 @@
     },
     "android": {
       "package": "com.boominathan.voiceassistant",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#0d1117"
+      },
       "permissions": [
         "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS",
         "android.permission.INTERNET",
         "android.permission.MODIFY_AUDIO_SETTINGS"
       ]

@@ -6,24 +6,45 @@ export async function requestMicPermission(): Promise<boolean> {
   return granted;
 }
 
-export async function startRecording(): Promise<Audio.Recording> {
+export async function startRecording(
+  onMetering?: (level01: number, meteringDb: number) => void
+): Promise<Audio.Recording> {
   await Audio.setAudioModeAsync({
     allowsRecordingIOS: true,
     playsInSilentModeIOS: true,
   });
 
+  const options: Audio.RecordingOptions = {
+    ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
+    isMeteringEnabled: true,
+  };
+
+  const onStatus = onMetering
+    ? (status: Audio.RecordingStatus) => {
+        if (!status.isRecording || typeof status.metering !== "number") return;
+        const db = status.metering;
+        const normalized = Math.max(0, Math.min(1, (db + 55) / 50));
+        onMetering(normalized, db);
+      }
+    : undefined;
+
   const { recording } = await Audio.Recording.createAsync(
-    Audio.RecordingOptionsPresets.HIGH_QUALITY
+    options,
+    onStatus,
+    onMetering ? 120 : undefined
   );
   return recording;
 }
 
 export async function stopRecording(recording: Audio.Recording): Promise<string> {
-  await recording.stopAndUnloadAsync();
-  await Audio.setAudioModeAsync({
-    allowsRecordingIOS: false,
-    playsInSilentModeIOS: true,
-  });
+  try {
+    await recording.stopAndUnloadAsync();
+  } finally {
+    await Audio.setAudioModeAsync({
+      allowsRecordingIOS: false,
+      playsInSilentModeIOS: true,
+    });
+  }
 
   const uri = recording.getURI();
   if (!uri) {
@@ -49,11 +70,24 @@ export async function playBase64Wav(audioBase64: string): Promise<void> {
   );
 
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(safetyTimer);
+      void sound.unloadAsync().catch(() => undefined);
+      void FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
+      resolve();
+    };
+
+    const safetyTimer = setTimeout(finish, 30000);
     sound.setOnPlaybackStatusUpdate((status: AVPlaybackStatus) => {
-      if (status.isLoaded && status.didJustFinish) {
-        void sound.unloadAsync();
-        void FileSystem.deleteAsync(fileUri, { idempotent: true });
-        resolve();
+      if (!status.isLoaded) {
+        if (status.error) finish();
+        return;
+      }
+      if (status.didJustFinish) {
+        finish();
       }
     });
   });

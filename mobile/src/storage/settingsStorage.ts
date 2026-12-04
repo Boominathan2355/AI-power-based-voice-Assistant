@@ -1,13 +1,16 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import type { ServerSettings } from "../types";
+import { ALLOWED_LANGUAGE_MODES, type LanguageMode, type ServerSettings } from "../types";
 
 const STORAGE_KEY = "voice_assistant_server_settings_v1";
 
 export const DEFAULT_SERVER_PLACEHOLDER = "https://voice.example.com";
+export const DEFAULT_ASSISTANT_NAME = "Voice Assistant";
 
 export const DEFAULT_SETTINGS: ServerSettings = {
+  assistantName: (process.env.EXPO_PUBLIC_ASSISTANT_NAME || "").trim() || DEFAULT_ASSISTANT_NAME,
   serverUrl: (process.env.EXPO_PUBLIC_SERVER_URL || "").trim() || DEFAULT_SERVER_PLACEHOLDER,
   apiKey: (process.env.EXPO_PUBLIC_API_KEY || "").trim(),
+  languageMode: "auto",
 };
 
 interface StoredSettings extends ServerSettings {
@@ -38,7 +41,16 @@ export async function loadSettings(): Promise<ServerSettings> {
     const storedKey = typeof parsed.apiKey === "string" ? parsed.apiKey : "";
     const apiKey = envChanged && envKey ? envKey : storedKey || envKey;
 
-    return { serverUrl, apiKey };
+    const storedName =
+      typeof parsed.assistantName === "string" && parsed.assistantName.trim()
+        ? parsed.assistantName.trim()
+        : DEFAULT_SETTINGS.assistantName;
+
+    const rawLang = parsed.languageMode as LanguageMode | undefined;
+    const languageMode: LanguageMode =
+      rawLang && ALLOWED_LANGUAGE_MODES.includes(rawLang) ? rawLang : "auto";
+
+    return { assistantName: storedName, serverUrl, apiKey, languageMode };
   } catch {
     return DEFAULT_SETTINGS;
   }

@@ -166,7 +166,13 @@ class ActionRouter:
         self._memory_turns = memory_turns
         self._music_dir = Path(music_dir) if music_dir else None
 
-    def resolve(self, text: str, *, session_id: str = "default") -> TurnResolution:
+    def resolve(
+        self,
+        text: str,
+        *,
+        session_id: str = "default",
+        language_mode: str = "auto",
+    ) -> TurnResolution:
         """Resolve an utterance to a command, spoken reply, and optional device action."""
         cleaned = text.strip()
         if not cleaned:
@@ -184,22 +190,29 @@ class ActionRouter:
             return TurnResolution(command=cmd_name, reply=reply)
 
         if self._brain is not None:
-            res = self._resolve_with_brain(cleaned, session_id)
+            res = self._resolve_with_brain(cleaned, session_id, language_mode=language_mode)
             if res is not None:
                 self._record_memory(session_id, cleaned, res.reply)
                 return res
 
         return TurnResolution(command="unmatched", reply=UNMATCHED_REPLY)
 
-    def _build_live_context(self) -> str:
+    def _build_live_context(self, language_mode: str = "auto") -> str:
         now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+        lang_hint = f"Language mode: {language_mode} (allowed: English, Tamil, Thanglish)"
         if self._db is None:
-            return f"Local time: {now_str}"
+            return f"Local time: {now_str}; {lang_hint}"
         contacts = [str(c["name"]) for c in self._db.list_contacts()[:20]]
         contacts_str = ", ".join(contacts) if contacts else "none"
-        return f"Local time: {now_str}; Saved contacts: {contacts_str}"
+        return f"Local time: {now_str}; {lang_hint}; Saved contacts: {contacts_str}"
 
-    def _resolve_with_brain(self, text: str, session_id: str) -> TurnResolution | None:
+    def _resolve_with_brain(
+        self,
+        text: str,
+        session_id: str,
+        *,
+        language_mode: str = "auto",
+    ) -> TurnResolution | None:
         if self._brain is None:
             return None
         history = (
@@ -211,7 +224,7 @@ class ActionRouter:
             raw_reply = self._brain.generate(
                 text,
                 history=history,
-                context=self._build_live_context(),
+                context=self._build_live_context(language_mode),
             )
         except Exception as exc:
             logger.warning("ai_brain_failed", error=str(exc))

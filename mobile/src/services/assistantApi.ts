@@ -80,6 +80,7 @@ export async function sendVoiceTurn(params: {
   apiKey: string;
   audioUri: string;
   sessionId?: string;
+  languageMode?: string;
 }): Promise<TurnResponse> {
   const baseUrl = normalizeBaseUrl(params.serverUrl);
   const formData = new FormData();
@@ -97,10 +98,11 @@ export async function sendVoiceTurn(params: {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const session = encodeURIComponent(params.sessionId || "mobile-default");
+  const langMode = encodeURIComponent(params.languageMode || "auto");
 
   try {
     const response = await fetch(
-      `${baseUrl}/api/v1/turn?include_audio=true&session_id=${session}`,
+      `${baseUrl}/api/v1/turn?include_audio=true&session_id=${session}&language_mode=${langMode}`,
       {
         method: "POST",
         headers: {
@@ -129,6 +131,7 @@ export function sendTextTurn(params: {
   apiKey: string;
   text: string;
   sessionId?: string;
+  languageMode?: string;
 }): Promise<TurnResponse> {
   return apiJson<TurnResponse>(params.serverUrl, params.apiKey, "/api/v1/chat", {
     method: "POST",
@@ -136,6 +139,7 @@ export function sendTextTurn(params: {
       text: params.text,
       include_audio: true,
       session_id: params.sessionId || "mobile-default",
+      language_mode: params.languageMode || "auto",
     }),
   });
 }

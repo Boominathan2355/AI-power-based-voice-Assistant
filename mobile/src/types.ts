@@ -24,16 +24,29 @@ export interface TurnResponse {
   audio_base64: string | null;
 }
 
+export type LanguageMode = "auto" | "english" | "tamil" | "thanglish";
+
+export const ALLOWED_LANGUAGE_MODES: readonly LanguageMode[] = [
+  "auto",
+  "english",
+  "tamil",
+  "thanglish",
+];
+
 export interface HealthResponse {
   status: string;
+  assistant_name?: string;
+  allowed_languages?: string[];
   asr_loaded: boolean;
   tts_loaded: boolean;
   llm_provider?: string;
 }
 
 export interface ServerSettings {
+  assistantName: string;
   serverUrl: string;
   apiKey: string;
+  languageMode: LanguageMode;
 }
 
 export interface ConversationEntry {

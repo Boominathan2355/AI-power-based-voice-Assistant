@@ -15,6 +15,8 @@ from faster_whisper import WhisperModel
 logger = structlog.get_logger(__name__)
 
 TARGET_SAMPLE_RATE = 16000
+ALLOWED_LANGUAGES = frozenset({"en", "ta"})
+_AUTO_PROMPT = "English, Tamil, and Thanglish conversation."
 
 
 class WhisperASR:
@@ -62,12 +64,31 @@ class WhisperASR:
         )
         return np.frombuffer(proc.stdout, dtype=np.int16)
 
-    def transcribe_file(self, path: Path) -> tuple[str, str]:
+    @staticmethod
+    def _whisper_language_args(language_mode: str) -> tuple[str | None, str | None]:
+        mode = language_mode.strip().lower()
+        if mode == "english":
+            return "en", None
+        if mode == "tamil":
+            return "ta", None
+        if mode == "thanglish":
+            return "en", _AUTO_PROMPT
+        return None, _AUTO_PROMPT
+
+    def transcribe_file(
+        self,
+        path: Path,
+        *,
+        language_mode: str = "auto",
+    ) -> tuple[str, str]:
         """Transcribe an audio file and return (text, detected_language)."""
         t0 = time.perf_counter()
+        lang_arg, prompt_arg = self._whisper_language_args(language_mode)
         try:
             segments, info = self._model.transcribe(
                 str(path),
+                language=lang_arg,
+                initial_prompt=prompt_arg,
                 beam_size=self._beam_size,
                 vad_filter=True,
                 condition_on_previous_text=False,
@@ -76,38 +97,47 @@ class WhisperASR:
             if "metadata_errors" not in str(exc):
                 raise
             samples = self._decode_with_ffmpeg(path)
-            return self.transcribe_array(samples, TARGET_SAMPLE_RATE)
+            return self.transcribe_array(samples, TARGET_SAMPLE_RATE, language_mode=language_mode)
         text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        detected = info.language if info.language in ALLOWED_LANGUAGES else "en"
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         logger.debug(
             "asr_transcribe_file",
             elapsed_ms=round(elapsed_ms, 1),
-            language=info.language,
+            language=detected,
             text=text,
         )
-        return text, info.language
+        return text, detected
 
     def transcribe_array(
-        self, audio: np.ndarray, sample_rate: int = TARGET_SAMPLE_RATE
+        self,
+        audio: np.ndarray,
+        sample_rate: int = TARGET_SAMPLE_RATE,
+        *,
+        language_mode: str = "auto",
     ) -> tuple[str, str]:
         """Transcribe a 1D numpy audio array and return (text, detected_language)."""
         t0 = time.perf_counter()
         samples = self._prepare_audio(audio, sample_rate)
+        lang_arg, prompt_arg = self._whisper_language_args(language_mode)
         segments, info = self._model.transcribe(
             samples,
+            language=lang_arg,
+            initial_prompt=prompt_arg,
             beam_size=self._beam_size,
             vad_filter=True,
             condition_on_previous_text=False,
         )
         text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        detected = info.language if info.language in ALLOWED_LANGUAGES else "en"
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         logger.debug(
             "asr_transcribe_array",
             elapsed_ms=round(elapsed_ms, 1),
-            language=info.language,
+            language=detected,
             text=text,
         )
-        return text, info.language
+        return text, detected
 
     @staticmethod
     def _prepare_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
