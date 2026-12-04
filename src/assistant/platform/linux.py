@@ -5,17 +5,16 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
-from pathlib import Path
 
 import structlog
-from PIL import Image
-from platformdirs import user_cache_dir, user_data_dir
 
-from assistant.platform.base import grab_screen_via_mss, play_wav_via_sounddevice
+from assistant.platform.base import (
+    MssScreenGrabber,
+    PlatformPaths,
+    play_wav_via_sounddevice,
+)
 
 logger = structlog.get_logger(__name__)
-
-_APP_NAME = "voice-assistant"
 
 
 class LinuxAudioPlayer:
@@ -70,25 +69,9 @@ class LinuxAppLauncher:
         return False
 
 
-class LinuxScreenGrabber:
+class LinuxScreenGrabber(MssScreenGrabber):
     """Screen capture on Linux via mss."""
 
-    def grab_screen(self) -> Image.Image:
-        """Capture the primary screen."""
-        return grab_screen_via_mss()
 
-
-class LinuxPaths:
+class LinuxPaths(PlatformPaths):
     """XDG-compliant data and cache paths on Linux."""
-
-    def data_dir(self) -> Path:
-        """Return and ensure the user data directory."""
-        path = Path(user_data_dir(_APP_NAME))
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    def cache_dir(self) -> Path:
-        """Return and ensure the user cache directory."""
-        path = Path(user_cache_dir(_APP_NAME))
-        path.mkdir(parents=True, exist_ok=True)
-        return path

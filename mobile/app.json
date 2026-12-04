@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "name": "Voice Assistant",
+    "slug": "voice-assistant-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Allow microphone access to talk to your voice assistant."
+      }
+    },
+    "android": {
+      "permissions": [
+        "android.permission.RECORD_AUDIO"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-av",
+        {
+          "microphonePermission": "Allow Voice Assistant to access your microphone."
+        }
+      ]
+    ]
+  }
+}

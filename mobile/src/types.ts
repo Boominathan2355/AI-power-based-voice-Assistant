@@ -1,0 +1,84 @@
+export interface AssistantAction {
+  type: string;
+  target?: string;
+  phone?: string;
+  text?: string;
+  id?: number;
+  title?: string;
+  due_at?: string;
+  provider?: string;
+  query?: string;
+  stream_path?: string;
+  seconds?: number;
+  label?: string;
+  destination?: string;
+}
+
+export interface TurnResponse {
+  transcript: string;
+  language: string;
+  command: string;
+  reply: string;
+  action: AssistantAction | null;
+  actions?: AssistantAction[];
+  audio_base64: string | null;
+}
+
+export interface HealthResponse {
+  status: string;
+  asr_loaded: boolean;
+  tts_loaded: boolean;
+  llm_provider?: string;
+}
+
+export interface ServerSettings {
+  serverUrl: string;
+  apiKey: string;
+}
+
+export interface ConversationEntry {
+  id: string;
+  transcript: string;
+  command: string;
+  reply: string;
+  action: AssistantAction | null;
+  audioBase64: string | null;
+  createdAt: string;
+}
+
+export interface TodoItem {
+  id: number;
+  title: string;
+  done: boolean;
+  created_at: string;
+}
+
+export interface ReminderItem {
+  id: number;
+  title: string;
+  due_at: string;
+  done: boolean;
+  created_at: string;
+}
+
+export interface ContactItem {
+  id: number;
+  name: string;
+  phone: string;
+}
+
+export interface ExpenseItem {
+  id: number;
+  amount: number;
+  category: string;
+  description: string;
+  created_at: string;
+}
+
+export interface CreationItem {
+  id: number;
+  kind: "story" | "song" | "idea" | string;
+  title: string;
+  content: string;
+  created_at: string;
+}

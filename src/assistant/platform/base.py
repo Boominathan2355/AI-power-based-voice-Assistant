@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from PIL import Image
+from platformdirs import user_cache_dir, user_data_dir
+
+APP_NAME = "voice-assistant"
 
 
 @runtime_checkable
@@ -67,3 +70,27 @@ def grab_screen_via_mss() -> Image.Image:
         monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
         shot = sct.grab(monitor)
         return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+
+class MssScreenGrabber:
+    """Cross-platform ScreenGrabber backed by mss."""
+
+    def grab_screen(self) -> Image.Image:
+        """Capture the primary screen."""
+        return grab_screen_via_mss()
+
+
+class PlatformPaths:
+    """OS-appropriate data and cache directories via platformdirs."""
+
+    def data_dir(self) -> Path:
+        """Return and ensure the user data directory."""
+        path = Path(user_data_dir(APP_NAME))
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def cache_dir(self) -> Path:
+        """Return and ensure the user cache directory."""
+        path = Path(user_cache_dir(APP_NAME))
+        path.mkdir(parents=True, exist_ok=True)
+        return path

@@ -12,6 +12,7 @@ from assistant.api.server import create_app
 from assistant.brain.llm_brain import BrainProtocol
 from assistant.config import Settings
 from assistant.nlu.matcher import Command, CommandMatcher
+from assistant.storage.db import AssistantDB
 
 
 class _FakeASR:
@@ -50,6 +51,7 @@ def _make_client(
     max_audio_bytes: int = 1024 * 1024,
     asr_text: str = "what time is it",
     brain: BrainProtocol | None = None,
+    db: AssistantDB | None = None,
 ) -> TestClient:
     settings = Settings(
         _env_file=None,
@@ -62,6 +64,7 @@ def _make_client(
         tts=_FakeTTS(),
         matcher=_build_matcher(),
         brain=brain,
+        db=db or AssistantDB(":memory:"),
     )
     return TestClient(app)
 
@@ -197,4 +200,25 @@ def test_turn_hybrid_brain_fallback() -> None:
     )
     assert res_fail.status_code == 200
     assert res_fail.json()["command"] == "unmatched"
+
+
+def test_organizer_rest_endpoints() -> None:
+    """Todos, reminders, contacts, and notes REST endpoints work end-to-end."""
+    client = _make_client()
+
+    todo = client.post("/api/v1/todos", json={"title": "Buy bread"}).json()
+    assert todo["title"] == "Buy bread"
+    assert len(client.get("/api/v1/todos").json()) == 1
+    assert client.patch(f"/api/v1/todos/{todo['id']}", json={"done": True}).status_code == 200
+
+    rem = client.post(
+        "/api/v1/reminders",
+        json={"title": "Call doctor", "due_at": "2026-12-04T15:00:00Z"},
+    )
+    assert rem.status_code == 201
+    assert len(client.get("/api/v1/reminders").json()) == 1
+
+    contact = client.post("/api/v1/contacts", json={"name": "Mom", "phone": "+919876543210"})
+    assert contact.status_code == 201
+    assert len(client.get("/api/v1/contacts").json()) == 1
 

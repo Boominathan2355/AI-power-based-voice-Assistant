@@ -22,6 +22,7 @@ from assistant.config import Settings
 from assistant.core.engine import Engine
 from assistant.logging_setup import configure_logging
 from assistant.nlu.matcher import Command, CommandMatcher, load_command_patterns
+from assistant.storage.db import AssistantDB
 from assistant.tools.app_tool import ChromeTool, EditorTool
 from assistant.tools.ocr_tool import OcrScreenTool
 from assistant.tools.system_tool import SystemTool
@@ -192,6 +193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         wake_detector=wake_detector,
         player=player,
         brain=get_brain(settings),
+        db=AssistantDB(settings.db_path),
     )
 
     engine.speak("Assistant ready")

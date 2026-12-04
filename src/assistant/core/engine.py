@@ -13,10 +13,11 @@ import structlog
 from assistant.audio.player import SpeakerPlayer
 from assistant.brain.llm_brain import BrainProtocol
 from assistant.nlu.matcher import CommandMatcher
+from assistant.storage.db import AssistantDB
+from assistant.tools.action_router import ActionRouter
 from assistant.wake.detector import WakeWordDetector
 
 logger = structlog.get_logger(__name__)
-UNMATCHED_REPLY = "Sorry, I did not catch that"
 
 
 class RecorderProtocol(Protocol):
@@ -46,40 +47,6 @@ class TTSProtocol(Protocol):
 ClassifierFn = Callable[[str], tuple[str, str] | None]
 
 
-def resolve_reply(
-    text: str,
-    matcher: CommandMatcher,
-    *,
-    brain: BrainProtocol | None = None,
-    classifier: ClassifierFn | None = None,
-) -> tuple[str, str]:
-    """Resolve an utterance using rules first, falling back to the AI brain."""
-    if not text.strip():
-        return "unmatched", UNMATCHED_REPLY
-
-    if classifier is not None:
-        try:
-            classified = classifier(text)
-            if classified is not None:
-                return classified
-        except Exception as exc:
-            logger.warning("classifier_failed_falling_back_to_regex", error=str(exc))
-
-    matched = matcher.match(text)
-    if matched is not None:
-        return matched
-
-    if brain is not None:
-        try:
-            reply = brain.generate(text)
-            if reply:
-                return "ai_brain", reply
-        except Exception as exc:
-            logger.warning("ai_brain_failed", error=str(exc))
-
-    return "unmatched", UNMATCHED_REPLY
-
-
 class Engine:
     """Orchestrates wake detection, VAD recording, ASR, rule matching, and TTS."""
 
@@ -93,6 +60,8 @@ class Engine:
         player: SpeakerPlayer | None = None,
         classifier: ClassifierFn | None = None,
         brain: BrainProtocol | None = None,
+        db: AssistantDB | None = None,
+        router: ActionRouter | None = None,
     ) -> None:
         self._recorder = recorder
         self._asr = asr
@@ -102,6 +71,7 @@ class Engine:
         self._player = player or SpeakerPlayer()
         self._classifier = classifier
         self._brain = brain
+        self._router = router or ActionRouter(matcher, db=db, brain=brain)
 
     def speak(self, text: str) -> float:
         """Synthesize and play a short phrase, returning total TTS+playback ms."""
@@ -111,12 +81,15 @@ class Engine:
         return (time.perf_counter() - t0) * 1000.0
 
     def _classify_or_match(self, text: str) -> tuple[str, str]:
-        return resolve_reply(
-            text,
-            self._matcher,
-            brain=self._brain,
-            classifier=self._classifier,
-        )
+        if self._classifier is not None and text.strip():
+            try:
+                classified = self._classifier(text)
+                if classified is not None:
+                    return classified
+            except Exception as exc:
+                logger.warning("classifier_failed_falling_back_to_regex", error=str(exc))
+        res = self._router.resolve(text)
+        return res.command, res.reply
 
     def run_once(self) -> None:
         """Execute a single wake -> listen -> match -> speak turn."""

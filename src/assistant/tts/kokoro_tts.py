@@ -40,6 +40,7 @@ class KokoroTTS:
 
         self._voice = voice
         self._pipeline = KPipeline(lang_code=lang_code, device="cpu")
+        self._cached_short_wav = lru_cache(maxsize=64)(self._render_wav_bytes)
 
     def synthesize(self, text: str) -> tuple[np.ndarray, int]:
         """Synthesize a short phrase to (float32_samples, sample_rate)."""
@@ -58,14 +59,22 @@ class KokoroTTS:
         logger.debug("tts_synthesize", elapsed_ms=round(elapsed_ms, 1), chars=len(text))
         return samples, KOKORO_SAMPLE_RATE
 
-    def synthesize_wav_bytes(self, text: str) -> bytes:
-        """Synthesize text directly to in-memory 16-bit PCM WAV bytes."""
+    def _render_wav_bytes(self, text: str) -> bytes:
         samples, sr = self.synthesize(text)
         if samples.size == 0:
             return b""
         buf = io.BytesIO()
         sf.write(buf, samples, sr, format="WAV", subtype="PCM_16")
         return buf.getvalue()
+
+    def synthesize_wav_bytes(self, text: str) -> bytes:
+        """Synthesize text directly to in-memory 16-bit PCM WAV bytes (cached for short phrases)."""
+        clean = text.strip()
+        if not clean:
+            return b""
+        if len(clean) <= 120:
+            return self._cached_short_wav(clean)
+        return self._render_wav_bytes(clean)
 
 
 @lru_cache(maxsize=1)

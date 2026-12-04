@@ -63,6 +63,9 @@ class Settings(BaseSettings):
     )
     llm_timeout_s: float = Field(default=15.0, ge=1.0, le=120.0)
     llm_max_tokens: int = Field(default=120, ge=16, le=2048)
+    llm_memory_turns: int = Field(default=8, ge=0, le=30)
+    db_path: str = "data/assistant.db"
+    music_dir: str = "data/music"
     tesseract_cmd: str | None = None
     cpu_threads: int = Field(default=0, ge=0)
 

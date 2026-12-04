@@ -23,6 +23,13 @@ dist/
 .coverage
 htmlcov/
 
-# Logs and temporary audio
+# Logs, database, and temporary audio
 *.log
 *.wav
+data/
+*.db
+
+# Mobile client (Expo / React Native)
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/

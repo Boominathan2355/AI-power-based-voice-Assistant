@@ -49,6 +49,7 @@ dev = [
 assistant = "assistant.main:main"
 assistant-ws = "assistant.display.ws_server:run"
 assistant-api = "assistant.api.server:run"
+assistant-health = "assistant.api.health_monitor:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

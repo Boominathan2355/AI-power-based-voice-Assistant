@@ -1,34 +1,41 @@
-"""Headless FastAPI server exposing ASR, NLU, and TTS for mobile clients."""
+"""Headless FastAPI server exposing ASR, NLU, AI Brain, TTS, and organizer APIs."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import hmac
+import io
 import re
 import tempfile
 import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
+import soundfile as sf
 import structlog
 import uvicorn
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from assistant.asr.whisper_asr import get_asr
 from assistant.brain.llm_brain import BrainProtocol, get_brain
 from assistant.config import Settings
-from assistant.core.engine import ASRProtocol, TTSProtocol, resolve_reply
+from assistant.core.engine import ASRProtocol, TTSProtocol
 from assistant.logging_setup import configure_logging
 from assistant.main import build_matcher
 from assistant.nlu.matcher import CommandMatcher
+from assistant.storage.db import AssistantDB
+from assistant.tools.action_router import ActionRouter
 from assistant.tts.kokoro_tts import configure_cpu_threads, get_tts
 
 logger = structlog.get_logger(__name__)
 
 _SAFE_SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
+_NOT_FOUND_RESPONSE: dict[int | str, dict[str, Any]] = {404: {"description": "Not found"}}
 
 
 class ASRResponse(BaseModel):
@@ -45,13 +52,63 @@ class TTSRequest(BaseModel):
 
 
 class TurnResponse(BaseModel):
-    """Response payload for a full voice turn (ASR -> NLU -> TTS)."""
+    """Response payload for a full voice turn (ASR -> NLU/Brain -> TTS)."""
 
     transcript: str
     language: str
     command: str
     reply: str
+    action: dict[str, Any] | None = None
+    actions: list[dict[str, Any]] = Field(default_factory=list)
     audio_base64: str | None = None
+
+
+class TodoCreate(BaseModel):
+    """Create a new to-do item."""
+
+    title: str = Field(min_length=1, max_length=200)
+
+
+class TodoPatch(BaseModel):
+    """Update completion state of a to-do item."""
+
+    done: bool
+
+
+class ReminderCreate(BaseModel):
+    """Create a new reminder."""
+
+    title: str = Field(min_length=1, max_length=200)
+    due_at: str = Field(min_length=4, max_length=64)
+
+
+class ContactCreate(BaseModel):
+    """Create or update a contact for voice calling."""
+
+    name: str = Field(min_length=1, max_length=100)
+    phone: str = Field(min_length=3, max_length=30)
+
+
+class NoteCreate(BaseModel):
+    """Create a quick note."""
+
+    content: str = Field(min_length=1, max_length=1000)
+
+
+class ExpenseCreate(BaseModel):
+    """Create a personal expense entry."""
+
+    amount: float = Field(gt=0)
+    description: str = Field(min_length=1, max_length=200)
+    category: str = Field(default="General", min_length=1, max_length=50)
+
+
+class CreationCreate(BaseModel):
+    """Save a story, song, or idea."""
+
+    kind: str = Field(pattern="^(story|song|idea)$")
+    title: str = Field(min_length=1, max_length=120)
+    content: str = Field(min_length=1, max_length=4000)
 
 
 def _safe_audio_suffix(filename: str | None) -> str:
@@ -85,12 +142,316 @@ def _extract_bearer_token(authorization: str | None) -> str | None:
     return token
 
 
+def _transcribe_upload_bytes(
+    asr: ASRProtocol,
+    audio_bytes: bytes,
+    suffix: str,
+) -> tuple[str, str]:
+    transcribe_array = getattr(asr, "transcribe_array", None)
+    if suffix == ".wav" and callable(transcribe_array):
+        try:
+            samples, sample_rate = sf.read(io.BytesIO(audio_bytes), dtype="float32")
+            return transcribe_array(samples, int(sample_rate))
+        except Exception:
+            pass
+    with tempfile.TemporaryDirectory(prefix="assistant_api_audio_") as tmp_dir:
+        tmp_path = Path(tmp_dir) / f"input{suffix}"
+        tmp_path.write_bytes(audio_bytes)
+        return asr.transcribe_file(tmp_path)
+
+
+def _register_voice_routes(
+    app: FastAPI,
+    cfg: Settings,
+    auth_dep: Any,
+    get_asr_service: Callable[[], ASRProtocol],
+    get_tts_service: Callable[[], TTSProtocol],
+    get_router_service: Callable[[], ActionRouter],
+) -> None:
+    @app.post("/api/v1/asr", dependencies=[auth_dep])
+    async def transcribe_audio(
+        file: Annotated[UploadFile, File(...)],
+    ) -> ASRResponse:
+        """Transcribe an uploaded audio file into text."""
+        audio_bytes = await _read_bounded_upload(file, cfg.api_max_audio_bytes)
+        suffix = _safe_audio_suffix(file.filename)
+        text, language = await asyncio.to_thread(
+            _transcribe_upload_bytes,
+            get_asr_service(),
+            audio_bytes,
+            suffix,
+        )
+        return ASRResponse(text=text, language=language)
+
+    @app.post("/api/v1/tts", dependencies=[auth_dep])
+    async def synthesize_speech(payload: TTSRequest) -> Response:
+        """Synthesize text into 16-bit PCM WAV audio."""
+        wav_bytes = await asyncio.to_thread(
+            get_tts_service().synthesize_wav_bytes,
+            payload.text,
+        )
+        if not wav_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="No audio generated for provided text",
+            )
+        return Response(content=wav_bytes, media_type="audio/wav")
+
+    @app.post("/api/v1/turn", dependencies=[auth_dep])
+    async def process_turn(
+        file: Annotated[UploadFile, File(...)],
+        include_audio: Annotated[bool, Query()] = True,
+        session_id: Annotated[str, Query(min_length=1, max_length=64)] = "default",
+    ) -> TurnResponse:
+        """Run a complete mobile voice turn: ASR -> Router/Brain -> optional TTS."""
+        t0 = time.perf_counter()
+        audio_bytes = await _read_bounded_upload(file, cfg.api_max_audio_bytes)
+        suffix = _safe_audio_suffix(file.filename)
+
+        def _run_turn() -> TurnResponse:
+            transcript, language = _transcribe_upload_bytes(
+                get_asr_service(),
+                audio_bytes,
+                suffix,
+            )
+            resolution = get_router_service().resolve(transcript, session_id=session_id)
+
+            audio_b64: str | None = None
+            if include_audio and resolution.reply:
+                wav_bytes = get_tts_service().synthesize_wav_bytes(resolution.reply)
+                if wav_bytes:
+                    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+            return TurnResponse(
+                transcript=transcript,
+                language=language,
+                command=resolution.command,
+                reply=resolution.reply,
+                action=resolution.action,
+                actions=resolution.actions or ([resolution.action] if resolution.action else []),
+                audio_base64=audio_b64,
+            )
+
+        result = await asyncio.to_thread(_run_turn)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        logger.info(
+            "api_turn_completed",
+            command=result.command,
+            language=result.language,
+            has_action=result.action is not None,
+            elapsed_ms=round(elapsed_ms, 1),
+        )
+        return result
+
+
+def _register_organizer_routes(
+    app: FastAPI,
+    auth_dep: Any,
+    db_service: AssistantDB,
+) -> None:
+    @app.get("/api/v1/todos", dependencies=[auth_dep])
+    async def list_todos(include_done: bool = True) -> list[dict[str, Any]]:
+        return db_service.list_todos(include_done=include_done)
+
+    @app.post(
+        "/api/v1/todos",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[auth_dep],
+    )
+    async def create_todo(payload: TodoCreate) -> dict[str, Any]:
+        return db_service.add_todo(payload.title)
+
+    @app.patch(
+        "/api/v1/todos/{todo_id}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def update_todo(todo_id: int, payload: TodoPatch) -> dict[str, object]:
+        if not db_service.set_todo_done(todo_id, payload.done):
+            raise HTTPException(status_code=404, detail="Todo not found")
+        return {"id": todo_id, "done": payload.done}
+
+    @app.delete(
+        "/api/v1/todos/{todo_id}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def delete_todo(todo_id: int) -> dict[str, object]:
+        if not db_service.delete_todo(todo_id):
+            raise HTTPException(status_code=404, detail="Todo not found")
+        return {"deleted": todo_id}
+
+    @app.get("/api/v1/reminders", dependencies=[auth_dep])
+    async def list_reminders(include_done: bool = True) -> list[dict[str, Any]]:
+        return db_service.list_reminders(include_done=include_done)
+
+    @app.post(
+        "/api/v1/reminders",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[auth_dep],
+    )
+    async def create_reminder(payload: ReminderCreate) -> dict[str, Any]:
+        return db_service.add_reminder(payload.title, payload.due_at)
+
+    @app.patch(
+        "/api/v1/reminders/{reminder_id}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def update_reminder(reminder_id: int, payload: TodoPatch) -> dict[str, object]:
+        if not db_service.set_reminder_done(reminder_id, payload.done):
+            raise HTTPException(status_code=404, detail="Reminder not found")
+        return {"id": reminder_id, "done": payload.done}
+
+    @app.delete(
+        "/api/v1/reminders/{reminder_id}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def delete_reminder(reminder_id: int) -> dict[str, object]:
+        if not db_service.delete_reminder(reminder_id):
+            raise HTTPException(status_code=404, detail="Reminder not found")
+        return {"deleted": reminder_id}
+
+    @app.get("/api/v1/contacts", dependencies=[auth_dep])
+    async def list_contacts() -> list[dict[str, Any]]:
+        return db_service.list_contacts()
+
+    @app.post(
+        "/api/v1/contacts",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[auth_dep],
+    )
+    async def upsert_contact(payload: ContactCreate) -> dict[str, Any]:
+        return db_service.upsert_contact(payload.name, payload.phone)
+
+    @app.delete(
+        "/api/v1/contacts/{contact_id}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def delete_contact(contact_id: int) -> dict[str, object]:
+        if not db_service.delete_contact(contact_id):
+            raise HTTPException(status_code=404, detail="Contact not found")
+        return {"deleted": contact_id}
+
+    @app.get("/api/v1/notes", dependencies=[auth_dep])
+    async def list_notes() -> list[dict[str, Any]]:
+        return db_service.list_notes()
+
+    @app.post(
+        "/api/v1/notes",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[auth_dep],
+    )
+    async def create_note(payload: NoteCreate) -> dict[str, Any]:
+        return db_service.add_note(payload.content)
+
+    @app.delete(
+        "/api/v1/notes/{note_id}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def delete_note(note_id: int) -> dict[str, object]:
+        if not db_service.delete_note(note_id):
+            raise HTTPException(status_code=404, detail="Note not found")
+        return {"deleted": note_id}
+
+    @app.delete("/api/v1/memory/{session_id}", dependencies=[auth_dep])
+    async def clear_session_memory(session_id: str) -> dict[str, object]:
+        deleted = db_service.clear_memory(session_id)
+        return {"session_id": session_id, "cleared": deleted}
+
+    @app.get("/api/v1/expenses", dependencies=[auth_dep])
+    async def list_expenses(limit: int = 50) -> list[dict[str, Any]]:
+        return db_service.list_expenses(limit=limit)
+
+    @app.post(
+        "/api/v1/expenses",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[auth_dep],
+    )
+    async def create_expense(payload: ExpenseCreate) -> dict[str, Any]:
+        return db_service.add_expense(
+            payload.amount,
+            payload.description,
+            category=payload.category,
+        )
+
+    @app.delete(
+        "/api/v1/expenses/{expense_id}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def delete_expense(expense_id: int) -> dict[str, object]:
+        if not db_service.delete_expense(expense_id):
+            raise HTTPException(status_code=404, detail="Expense not found")
+        return {"deleted": expense_id}
+
+    @app.get("/api/v1/creations", dependencies=[auth_dep])
+    async def list_creations(kind: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        return db_service.list_creations(kind=kind, limit=limit)
+
+    @app.post(
+        "/api/v1/creations",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[auth_dep],
+    )
+    async def create_creation(payload: CreationCreate) -> dict[str, Any]:
+        return db_service.add_creation(payload.kind, payload.title, payload.content)
+
+    @app.delete(
+        "/api/v1/creations/{creation_id}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def delete_creation(creation_id: int) -> dict[str, object]:
+        if not db_service.delete_creation(creation_id):
+            raise HTTPException(status_code=404, detail="Creation not found")
+        return {"deleted": creation_id}
+
+
+def _register_music_routes(
+    app: FastAPI,
+    cfg: Settings,
+    auth_dep: Any,
+) -> None:
+    music_root = Path(cfg.music_dir).resolve()
+    allowed_exts = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
+
+    @app.get("/api/v1/music", dependencies=[auth_dep])
+    async def list_music_tracks() -> list[dict[str, str]]:
+        if not music_root.is_dir():
+            return []
+        return [
+            {"name": p.stem, "filename": p.name}
+            for p in sorted(music_root.iterdir())
+            if p.is_file() and p.suffix.lower() in allowed_exts
+        ]
+
+    @app.get(
+        "/api/v1/music/stream/{filename}",
+        dependencies=[auth_dep],
+        responses=_NOT_FOUND_RESPONSE,
+    )
+    async def stream_music_track(filename: str) -> FileResponse:
+        target = (music_root / filename).resolve()
+        if not target.is_relative_to(music_root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Track not found")
+        if target.suffix.lower() not in allowed_exts:
+            raise HTTPException(status_code=404, detail="Track not found")
+        return FileResponse(target)
+
+
 def create_app(
     settings: Settings | None = None,
     asr: ASRProtocol | None = None,
     tts: TTSProtocol | None = None,
     matcher: CommandMatcher | None = None,
     brain: BrainProtocol | None = None,
+    db: AssistantDB | None = None,
+    *,
+    preload: bool = False,
 ) -> FastAPI:
     """Create and configure the headless FastAPI mobile API application."""
     cfg = settings or Settings()
@@ -103,6 +464,9 @@ def create_app(
     tts_service = tts
     matcher_service = matcher
     brain_service = brain if brain is not None else get_brain(cfg)
+    owns_db = db is None
+    db_service = db if db is not None else AssistantDB(cfg.db_path)
+    router_service: ActionRouter | None = None
 
     def get_asr_service() -> ASRProtocol:
         nonlocal asr_service
@@ -123,11 +487,32 @@ def create_app(
             )
         return tts_service
 
-    def get_matcher_service() -> CommandMatcher:
-        nonlocal matcher_service
+    def get_router_service() -> ActionRouter:
+        nonlocal matcher_service, router_service
         if matcher_service is None:
             matcher_service = build_matcher(cfg)
-        return matcher_service
+        if router_service is None:
+            router_service = ActionRouter(
+                matcher_service,
+                db=db_service,
+                brain=brain_service,
+                memory_turns=cfg.llm_memory_turns,
+                music_dir=cfg.music_dir,
+            )
+        return router_service
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if preload:
+            await asyncio.to_thread(get_asr_service)
+            await asyncio.to_thread(get_tts_service)
+            get_router_service()
+            logger.info("api_models_preloaded")
+        try:
+            yield
+        finally:
+            if owns_db:
+                db_service.close()
 
     def verify_api_key(
         x_api_key: Annotated[str | None, Header()] = None,
@@ -142,7 +527,7 @@ def create_app(
                 detail="Invalid or missing API key",
             )
 
-    app = FastAPI(title="Voice Assistant Mobile API", version="0.1.0")
+    app = FastAPI(title="Voice Assistant Mobile API", version="0.2.0", lifespan=lifespan)
 
     @app.get("/health")
     async def health() -> dict[str, object]:
@@ -154,92 +539,17 @@ def create_app(
             "llm_provider": cfg.llm_provider,
         }
 
-    @app.post(
-        "/api/v1/asr",
-        response_model=ASRResponse,
-        dependencies=[Depends(verify_api_key)],
+    auth_dep = Depends(verify_api_key)
+    _register_voice_routes(
+        app,
+        cfg,
+        auth_dep,
+        get_asr_service,
+        get_tts_service,
+        get_router_service,
     )
-    async def transcribe_audio(file: UploadFile = File(...)) -> ASRResponse:
-        """Transcribe an uploaded audio file into text."""
-        audio_bytes = await _read_bounded_upload(file, cfg.api_max_audio_bytes)
-        suffix = _safe_audio_suffix(file.filename)
-
-        def _run() -> tuple[str, str]:
-            with tempfile.TemporaryDirectory(prefix="assistant_api_asr_") as tmp_dir:
-                tmp_path = Path(tmp_dir) / f"input{suffix}"
-                tmp_path.write_bytes(audio_bytes)
-                return get_asr_service().transcribe_file(tmp_path)
-
-        text, language = await asyncio.to_thread(_run)
-        return ASRResponse(text=text, language=language)
-
-    @app.post(
-        "/api/v1/tts",
-        dependencies=[Depends(verify_api_key)],
-    )
-    async def synthesize_speech(payload: TTSRequest) -> Response:
-        """Synthesize text into 16-bit PCM WAV audio."""
-        wav_bytes = await asyncio.to_thread(
-            get_tts_service().synthesize_wav_bytes,
-            payload.text,
-        )
-        if not wav_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="No audio generated for provided text",
-            )
-        return Response(content=wav_bytes, media_type="audio/wav")
-
-    @app.post(
-        "/api/v1/turn",
-        response_model=TurnResponse,
-        dependencies=[Depends(verify_api_key)],
-    )
-    async def process_turn(
-        file: UploadFile = File(...),
-        include_audio: Annotated[bool, Query()] = True,
-    ) -> TurnResponse:
-        """Run a complete mobile voice turn: ASR -> NLU -> optional TTS."""
-        t0 = time.perf_counter()
-        audio_bytes = await _read_bounded_upload(file, cfg.api_max_audio_bytes)
-        suffix = _safe_audio_suffix(file.filename)
-
-        def _run_turn() -> TurnResponse:
-            with tempfile.TemporaryDirectory(prefix="assistant_api_turn_") as tmp_dir:
-                tmp_path = Path(tmp_dir) / f"turn{suffix}"
-                tmp_path.write_bytes(audio_bytes)
-                transcript, language = get_asr_service().transcribe_file(tmp_path)
-
-            command, reply = resolve_reply(
-                transcript,
-                get_matcher_service(),
-                brain=brain_service,
-            )
-
-            audio_b64: str | None = None
-            if include_audio:
-                wav_bytes = get_tts_service().synthesize_wav_bytes(reply)
-                if wav_bytes:
-                    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
-
-            return TurnResponse(
-                transcript=transcript,
-                language=language,
-                command=command,
-                reply=reply,
-                audio_base64=audio_b64,
-            )
-
-        result = await asyncio.to_thread(_run_turn)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        logger.info(
-            "api_turn_completed",
-            command=result.command,
-            language=result.language,
-            elapsed_ms=round(elapsed_ms, 1),
-        )
-        return result
-
+    _register_organizer_routes(app, auth_dep, db_service)
+    _register_music_routes(app, cfg, auth_dep)
     return app
 
 
@@ -247,7 +557,7 @@ def run() -> None:
     """Run the headless Mobile API server with uvicorn."""
     settings = Settings()
     configure_logging(settings.log_level)
-    app = create_app(settings=settings)
+    app = create_app(settings=settings, preload=True)
     uvicorn.run(
         app,
         host=settings.api_host,
