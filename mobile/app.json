@@ -5,16 +5,20 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
-    "newArchEnabled": true,
+    "newArchEnabled": false,
     "ios": {
+      "bundleIdentifier": "com.boominathan.voiceassistant",
       "supportsTablet": true,
       "infoPlist": {
         "NSMicrophoneUsageDescription": "Allow microphone access to talk to your voice assistant."
       }
     },
     "android": {
+      "package": "com.boominathan.voiceassistant",
       "permissions": [
-        "android.permission.RECORD_AUDIO"
+        "android.permission.RECORD_AUDIO",
+        "android.permission.INTERNET",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
       ]
     },
     "plugins": [
@@ -24,6 +28,11 @@
           "microphonePermission": "Allow Voice Assistant to access your microphone."
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "ad2c394e-ac97-4389-bb36-042749798cde"
+      }
+    }
   }
 }

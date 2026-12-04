@@ -52,6 +52,14 @@ class TTSRequest(BaseModel):
     text: str = Field(min_length=1, max_length=1000)
 
 
+class ChatRequest(BaseModel):
+    """Request payload for a text-only assistant turn."""
+
+    text: str = Field(min_length=1, max_length=1000)
+    include_audio: bool = True
+    session_id: str = Field(default="default", min_length=1, max_length=64)
+
+
 class TurnResponse(BaseModel):
     """Response payload for a full voice turn (ASR -> NLU/Brain -> TTS)."""
 
@@ -161,6 +169,33 @@ def _transcribe_upload_bytes(
         return asr.transcribe_file(tmp_path)
 
 
+def _build_turn_response(
+    transcript: str,
+    language: str,
+    session_id: str,
+    include_audio: bool,
+    router: ActionRouter,
+    tts: TTSProtocol,
+) -> TurnResponse:
+    resolution = router.resolve(transcript, session_id=session_id)
+    audio_b64: str | None = None
+    if include_audio and resolution.reply:
+        wav_bytes = tts.synthesize_wav_bytes(resolution.reply)
+        if wav_bytes:
+            audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+    actions_list = resolution.actions or ([resolution.action] if resolution.action else [])
+    return TurnResponse(
+        transcript=transcript,
+        language=language,
+        command=resolution.command,
+        reply=resolution.reply,
+        action=resolution.action,
+        actions=actions_list,
+        audio_base64=audio_b64,
+    )
+
+
 def _register_voice_routes(
     app: FastAPI,
     cfg: Settings,
@@ -215,32 +250,42 @@ def _register_voice_routes(
                 audio_bytes,
                 suffix,
             )
-            resolution = get_router_service().resolve(transcript, session_id=session_id)
-
-            audio_b64: str | None = None
-            if include_audio and resolution.reply:
-                wav_bytes = get_tts_service().synthesize_wav_bytes(resolution.reply)
-                if wav_bytes:
-                    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
-
-            return TurnResponse(
-                transcript=transcript,
-                language=language,
-                command=resolution.command,
-                reply=resolution.reply,
-                action=resolution.action,
-                actions=resolution.actions or ([resolution.action] if resolution.action else []),
-                audio_base64=audio_b64,
+            return _build_turn_response(
+                transcript,
+                language,
+                session_id,
+                include_audio,
+                get_router_service(),
+                get_tts_service(),
             )
 
         result = await asyncio.to_thread(_run_turn)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         logger.info(
             "api_turn_completed",
             command=result.command,
             language=result.language,
             has_action=result.action is not None,
-            elapsed_ms=round(elapsed_ms, 1),
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+        )
+        return result
+
+    @app.post("/api/v1/chat", dependencies=[auth_dep])
+    async def process_text_turn(payload: ChatRequest) -> TurnResponse:
+        """Run a text turn through Router/Brain and optional TTS."""
+        t0 = time.perf_counter()
+        result = await asyncio.to_thread(
+            _build_turn_response,
+            payload.text,
+            "en",
+            payload.session_id,
+            payload.include_audio,
+            get_router_service(),
+            get_tts_service(),
+        )
+        logger.info(
+            "api_chat_completed",
+            command=result.command,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
         )
         return result
 

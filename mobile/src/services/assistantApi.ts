@@ -124,6 +124,22 @@ export async function sendVoiceTurn(params: {
   }
 }
 
+export function sendTextTurn(params: {
+  serverUrl: string;
+  apiKey: string;
+  text: string;
+  sessionId?: string;
+}): Promise<TurnResponse> {
+  return apiJson<TurnResponse>(params.serverUrl, params.apiKey, "/api/v1/chat", {
+    method: "POST",
+    body: JSON.stringify({
+      text: params.text,
+      include_audio: true,
+      session_id: params.sessionId || "mobile-default",
+    }),
+  });
+}
+
 export function fetchTodos(serverUrl: string, apiKey: string): Promise<TodoItem[]> {
   return apiJson<TodoItem[]>(serverUrl, apiKey, "/api/v1/todos");
 }

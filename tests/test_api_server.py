@@ -222,3 +222,18 @@ def test_organizer_rest_endpoints() -> None:
     assert contact.status_code == 201
     assert len(client.get("/api/v1/contacts").json()) == 1
 
+
+def test_chat_text_endpoint() -> None:
+    """Text chat endpoint resolves typed utterances without requiring audio upload."""
+    client = _make_client()
+    res = client.post(
+        "/api/v1/chat",
+        json={"text": "what time is it", "include_audio": False, "session_id": "t1"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["transcript"] == "what time is it"
+    assert body["command"] == "time"
+    assert body["reply"] == "It is 10:00 AM"
+    assert body["audio_base64"] is None
+

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -34,15 +36,47 @@ class WhisperASR:
             cpu_threads=cpu_threads,
         )
 
+    @staticmethod
+    def _decode_with_ffmpeg(path: Path) -> np.ndarray:
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            raise RuntimeError("ffmpeg is required to decode non-WAV audio fallback")
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-threads",
+                "1",
+                "-i",
+                str(path),
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-ar",
+                str(TARGET_SAMPLE_RATE),
+                "pipe:1",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return np.frombuffer(proc.stdout, dtype=np.int16)
+
     def transcribe_file(self, path: Path) -> tuple[str, str]:
         """Transcribe an audio file and return (text, detected_language)."""
         t0 = time.perf_counter()
-        segments, info = self._model.transcribe(
-            str(path),
-            beam_size=self._beam_size,
-            vad_filter=True,
-            condition_on_previous_text=False,
-        )
+        try:
+            segments, info = self._model.transcribe(
+                str(path),
+                beam_size=self._beam_size,
+                vad_filter=True,
+                condition_on_previous_text=False,
+            )
+        except TypeError as exc:
+            if "metadata_errors" not in str(exc):
+                raise
+            samples = self._decode_with_ffmpeg(path)
+            return self.transcribe_array(samples, TARGET_SAMPLE_RATE)
         text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         logger.debug(

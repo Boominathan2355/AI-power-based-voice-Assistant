@@ -20,3 +20,24 @@ npx expo start
 2. Tap **Settings** in the app header.
 3. Enter your Intabox Server URL (e.g. `http://<YOUR_INTABOX_IP>:8000` or `https://voice.yourdomain.com`) and your `ASSISTANT_API_KEY`.
 4. Tap **Save & Test**, then tap **Tap to Speak**.
+
+## Build Android APK
+
+Make sure `mobile/.env` contains your `EXPO_PUBLIC_SERVER_URL` and `EXPO_PUBLIC_API_KEY` before building.
+
+### Option A: Cloud APK Build via Expo EAS (No Android Studio Needed)
+```bash
+cd mobile
+npx eas-cli login
+npx eas-cli build -p android --profile preview
+```
+EAS builds the `.apk` in the cloud and gives you a download/QR link to install directly on Android.
+
+### Option B: Local APK Build (Requires Android Studio / SDK + JDK 17)
+```bash
+cd mobile
+npx expo prebuild --platform android
+cd android
+./gradlew assembleRelease
+```
+Output APK: `android/app/build/outputs/apk/release/app-release.apk`

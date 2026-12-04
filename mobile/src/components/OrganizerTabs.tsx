@@ -214,25 +214,27 @@ export function ContactsTab(
 ) {
   return (
     <View style={styles.tabBody}>
-      <View style={styles.inlineRow}>
+      <View style={styles.stackedForm}>
         <TextInput
-          style={[styles.input, { flex: 1, marginBottom: 0 }]}
+          style={[styles.input, { marginBottom: 0 }]}
           value={props.contactName}
           onChangeText={props.onChangeName}
           placeholder="Name (e.g. Mom)"
           placeholderTextColor="#666"
         />
-        <TextInput
-          style={[styles.input, { flex: 1, marginBottom: 0 }]}
-          value={props.contactPhone}
-          onChangeText={props.onChangePhone}
-          placeholder="Phone"
-          placeholderTextColor="#666"
-          keyboardType="phone-pad"
-        />
-        <Pressable style={styles.addBtn} onPress={props.onSave}>
-          <Text style={styles.modalBtnText}>Save</Text>
-        </Pressable>
+        <View style={styles.composerRow}>
+          <TextInput
+            style={[styles.input, { flex: 1, marginBottom: 0 }]}
+            value={props.contactPhone}
+            onChangeText={props.onChangePhone}
+            placeholder="Phone number"
+            placeholderTextColor="#666"
+            keyboardType="phone-pad"
+          />
+          <Pressable style={styles.addBtn} onPress={props.onSave}>
+            <Text style={styles.modalBtnText}>Save</Text>
+          </Pressable>
+        </View>
       </View>
       <FlatList
         data={props.contacts}

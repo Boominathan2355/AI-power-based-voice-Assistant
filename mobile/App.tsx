@@ -1,7 +1,16 @@
 import { StatusBar } from "expo-status-bar";
 import { Audio } from "expo-av";
 import React, { useEffect, useRef, useState } from "react";
-import { Alert, AppState, Pressable, SafeAreaView, Text, View } from "react-native";
+import {
+  Alert,
+  AppState,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  SafeAreaView,
+  Text,
+  View,
+} from "react-native";
 
 import {
   ContactsTab,
@@ -28,6 +37,7 @@ import {
   fetchExpenses,
   fetchReminders,
   fetchTodos,
+  sendTextTurn,
   sendVoiceTurn,
   toggleReminder,
   toggleTodo,
@@ -58,7 +68,14 @@ import type {
 
 type TabName = "voice" | "todos" | "reminders" | "expenses" | "studio" | "contacts";
 const SESSION_ID = "mobile-default";
-const TABS: TabName[] = ["voice", "todos", "reminders", "expenses", "studio", "contacts"];
+const TABS: { key: TabName; label: string }[] = [
+  { key: "voice", label: "Voice" },
+  { key: "todos", label: "Todos" },
+  { key: "reminders", label: "Remind" },
+  { key: "expenses", label: "Spend" },
+  { key: "studio", label: "Studio" },
+  { key: "contacts", label: "People" },
+];
 const HEALTH_CHECK_INTERVAL_MS = 25 * 60 * 1000;
 
 function getStatusLabel(connected: boolean | null): string {
@@ -244,6 +261,35 @@ export default function App() {
     }
   }
 
+  async function applyTurnResult(result: Awaited<ReturnType<typeof sendVoiceTurn>>): Promise<void> {
+    setConnected(true);
+    const entry: ConversationEntry = {
+      id: `${Date.now()}`,
+      transcript: result.transcript || "(silence)",
+      command: result.command,
+      reply: result.reply,
+      action: result.action,
+      audioBase64: result.audio_base64,
+      createdAt: new Date().toLocaleTimeString(),
+    };
+    setHistory((prev) => [entry, ...prev]);
+
+    if (result.audio_base64) {
+      setVoiceState("speaking");
+      await playBase64Wav(result.audio_base64);
+    }
+
+    const actionsList = resolveActionsList(result);
+    if (actionsList.length > 0) {
+      await executeDeviceActions(actionsList, {
+        serverUrl: settings.serverUrl,
+        apiKey: settings.apiKey,
+        onSetTimer: (seconds, label) => setActiveTimer({ remaining: seconds, label }),
+      });
+      await refreshOrganizerData(settings.serverUrl, settings.apiKey);
+    }
+  }
+
   async function submitRecordedTurn(activeRecording: Audio.Recording): Promise<void> {
     setVoiceState("processing");
     try {
@@ -254,35 +300,31 @@ export default function App() {
         audioUri,
         sessionId: SESSION_ID,
       });
-
-      setConnected(true);
-      const entry: ConversationEntry = {
-        id: `${Date.now()}`,
-        transcript: result.transcript || "(silence)",
-        command: result.command,
-        reply: result.reply,
-        action: result.action,
-        audioBase64: result.audio_base64,
-        createdAt: new Date().toLocaleTimeString(),
-      };
-      setHistory((prev) => [entry, ...prev]);
-
-      if (result.audio_base64) {
-        setVoiceState("speaking");
-        await playBase64Wav(result.audio_base64);
-      }
-
-      const actionsList = resolveActionsList(result);
-      if (actionsList.length > 0) {
-        await executeDeviceActions(actionsList, {
-          serverUrl: settings.serverUrl,
-          apiKey: settings.apiKey,
-          onSetTimer: (seconds, label) => setActiveTimer({ remaining: seconds, label }),
-        });
-        await refreshOrganizerData(settings.serverUrl, settings.apiKey);
-      }
+      await applyTurnResult(result);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Voice turn failed");
+    } finally {
+      setVoiceState("idle");
+    }
+  }
+
+  async function handleSendText(text: string): Promise<void> {
+    if (!isConfiguredServerUrl(settings.serverUrl)) {
+      setSettingsOpen(true);
+      return;
+    }
+    setErrorMsg(null);
+    setVoiceState("processing");
+    try {
+      const result = await sendTextTurn({
+        serverUrl: settings.serverUrl,
+        apiKey: settings.apiKey,
+        text,
+        sessionId: SESSION_ID,
+      });
+      await applyTurnResult(result);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Text turn failed");
     } finally {
       setVoiceState("idle");
     }
@@ -468,6 +510,7 @@ export default function App() {
         history={history}
         voiceState={voiceState}
         onMicPress={() => void handleMicPress()}
+        onSendText={(txt) => void handleSendText(txt)}
         onReplay={(b64) => void handleReplay(b64)}
       />
     );
@@ -476,58 +519,67 @@ export default function App() {
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar style="light" />
-
-      <View style={styles.header}>
-        <View>
-          <Text style={styles.title}>Voice Assistant</Text>
-          <Text style={styles.subtitle} numberOfLines={1}>
-            {settings.serverUrl}
-          </Text>
-        </View>
-        <View style={styles.headerRight}>
-          <View style={[styles.statusPill, getStatusPillStyle(connected)]}>
-            <Text style={styles.statusText}>{getStatusLabel(connected)}</Text>
-          </View>
-          <Pressable style={styles.settingsBtn} onPress={() => setSettingsOpen(true)}>
-            <Text style={styles.settingsBtnText}>Settings</Text>
-          </Pressable>
-        </View>
-      </View>
-
-      {errorMsg ? (
-        <View style={styles.errorBanner}>
-          <Text style={styles.errorText}>{errorMsg}</Text>
-        </View>
-      ) : null}
-
-      {activeTimer ? (
-        <TimerBanner
-          label={activeTimer.label}
-          remaining={activeTimer.remaining}
-          onCancel={() => setActiveTimer(null)}
-        />
-      ) : null}
-
-      {renderActiveTab()}
-
-      <View style={styles.tabBar}>
-        {TABS.map((name) => (
-          <Pressable
-            key={name}
-            style={[styles.tabBtn, tab === name && styles.tabBtnActive]}
-            onPress={() => {
-              setTab(name);
-              if (connected) {
-                void refreshOrganizerData(settings.serverUrl, settings.apiKey);
-              }
-            }}
-          >
-            <Text style={[styles.tabText, tab === name && styles.tabTextActive]}>
-              {name.toUpperCase()}
+      <KeyboardAvoidingView
+        style={styles.keyboardAvoid}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
+        <View style={styles.header}>
+          <View style={styles.headerLeft}>
+            <Text style={styles.title} numberOfLines={1}>
+              Voice Assistant
             </Text>
-          </Pressable>
-        ))}
-      </View>
+            <Text style={styles.subtitle} numberOfLines={1} ellipsizeMode="middle">
+              {settings.serverUrl}
+            </Text>
+          </View>
+          <View style={styles.headerRight}>
+            <View style={[styles.statusPill, getStatusPillStyle(connected)]}>
+              <Text style={styles.statusText}>{getStatusLabel(connected)}</Text>
+            </View>
+            <Pressable style={styles.settingsBtn} onPress={() => setSettingsOpen(true)}>
+              <Text style={styles.settingsBtnText}>Settings</Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {errorMsg ? (
+          <View style={styles.errorBanner}>
+            <Text style={styles.errorText}>{errorMsg}</Text>
+          </View>
+        ) : null}
+
+        {activeTimer ? (
+          <TimerBanner
+            label={activeTimer.label}
+            remaining={activeTimer.remaining}
+            onCancel={() => setActiveTimer(null)}
+          />
+        ) : null}
+
+        {renderActiveTab()}
+
+        <View style={styles.tabBar}>
+          {TABS.map(({ key, label }) => (
+            <Pressable
+              key={key}
+              style={[styles.tabBtn, tab === key && styles.tabBtnActive]}
+              onPress={() => {
+                setTab(key);
+                if (connected) {
+                  void refreshOrganizerData(settings.serverUrl, settings.apiKey);
+                }
+              }}
+            >
+              <Text
+                numberOfLines={1}
+                style={[styles.tabText, tab === key && styles.tabTextActive]}
+              >
+                {label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      </KeyboardAvoidingView>
 
       <SettingsModal
         visible={settingsOpen}
