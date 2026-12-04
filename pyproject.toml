@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-assistant"
+version = "0.1.0"
+description = "Cross-platform, fully local, CPU-only, voice-first rule-based assistant."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "faster-whisper>=1.0.3",
+    "kokoro>=0.9.0",
+    "soundfile>=0.12.1",
+    "numpy>=1.26",
+    "sounddevice>=0.4.6",
+    "pydantic>=2.8",
+    "pydantic-settings>=2.4",
+    "structlog>=24.1",
+    "pyyaml>=6.0",
+    "fastapi>=0.115",
+    "python-multipart>=0.0.9",
+    "uvicorn[standard]>=0.32",
+    "psutil>=6.0",
+    "pytesseract>=0.3.13",
+    "Pillow>=10.4",
+    "mss>=9.0",
+    "platformdirs>=4.2",
+    "torch>=2.2",
+    "pywin32>=306; sys_platform == 'win32'",
+    "webrtcvad>=2.0.10; sys_platform != 'win32'",
+    "pyobjc-framework-Cocoa>=10.3; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+windows = ["pywin32>=306; sys_platform == 'win32'"]
+linux = ["webrtcvad>=2.0.10; sys_platform != 'win32'"]
+macos = ["pyobjc-framework-Cocoa>=10.3; sys_platform == 'darwin'"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+assistant = "assistant.main:main"
+assistant-ws = "assistant.display.ws_server:run"
+assistant-api = "assistant.api.server:run"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+namespace_packages = true
+explicit_package_bases = true
+strict = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

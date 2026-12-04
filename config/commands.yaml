@@ -1,0 +1,19 @@
+commands:
+  time:
+    patterns:
+      - '\b(time|what time|neram|மணி)\b'
+  date:
+    patterns:
+      - '\b(date|today|தேதி)\b'
+  open_chrome:
+    patterns:
+      - '\b(open\s+chrome|chrome|குரோம்)\b'
+  open_editor:
+    patterns:
+      - '\b(open\s+(notepad|editor)|notepad)\b'
+  system_status:
+    patterns:
+      - '\b(system|status|cpu|ram)\b'
+  ocr_screen:
+    patterns:
+      - '\b(read\s+screen|screen\s+text|what.?s\s+on\s+screen)\b'
