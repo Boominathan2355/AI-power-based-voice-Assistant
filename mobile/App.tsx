@@ -503,7 +503,7 @@ export default function App() {
         recordingRef.current = null;
       }
 
-      recordingRef.current = await startRecording((level01, db) => {
+      const started = await startRecording((level01, db) => {
         setAudioLevel(level01);
         if (!liveModeRef.current || autoStoppingRef.current) return;
 
@@ -522,14 +522,21 @@ export default function App() {
           }
         }
       });
-      startAndroidChunkStreaming(recordingRef.current);
+      recordingRef.current = started.recording;
+      if (started.isStreamableAac) {
+        startAndroidChunkStreaming(started.recording);
+      }
       setVoiceState("recording");
+      addAppLog("info", "mic_started", started.isStreamableAac ? "AAC stream mode" : "Standard mode");
     } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to start recording";
       stopChunkStreaming();
       wsSessionRef.current?.abort();
       wsSessionRef.current = null;
       setVoiceState("idle");
-      setErrorMsg(err instanceof Error ? err.message : "Failed to start recording");
+      setErrorMsg(msg);
+      addAppLog("error", "mic_start_error", msg);
+      Alert.alert("Microphone Error", msg);
     } finally {
       micStartingRef.current = false;
     }

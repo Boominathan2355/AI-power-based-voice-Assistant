@@ -6,26 +6,18 @@ export async function requestMicPermission(): Promise<boolean> {
   return granted;
 }
 
+export interface StartedRecording {
+  recording: Audio.Recording;
+  isStreamableAac: boolean;
+}
+
 export async function startRecording(
   onMetering?: (level01: number, meteringDb: number) => void
-): Promise<Audio.Recording> {
+): Promise<StartedRecording> {
   await Audio.setAudioModeAsync({
     allowsRecordingIOS: true,
     playsInSilentModeIOS: true,
   });
-
-  const options: Audio.RecordingOptions = {
-    ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
-    isMeteringEnabled: true,
-    android: {
-      extension: ".aac",
-      outputFormat: Audio.AndroidOutputFormat.AAC_ADTS,
-      audioEncoder: Audio.AndroidAudioEncoder.AAC,
-      sampleRate: 16000,
-      numberOfChannels: 1,
-      bitRate: 32000,
-    },
-  };
 
   const onStatus = onMetering
     ? (status: Audio.RecordingStatus) => {
@@ -36,12 +28,35 @@ export async function startRecording(
       }
     : undefined;
 
-  const { recording } = await Audio.Recording.createAsync(
-    options,
-    onStatus,
-    onMetering ? 120 : undefined
-  );
-  return recording;
+  const intervalMs = onMetering ? 120 : undefined;
+  const aacOptions: Audio.RecordingOptions = {
+    ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
+    isMeteringEnabled: true,
+    android: {
+      extension: ".aac",
+      outputFormat: Audio.AndroidOutputFormat.AAC_ADTS,
+      audioEncoder: Audio.AndroidAudioEncoder.AAC,
+      sampleRate: 44100,
+      numberOfChannels: 1,
+      bitRate: 64000,
+    },
+  };
+
+  try {
+    const { recording } = await Audio.Recording.createAsync(aacOptions, onStatus, intervalMs);
+    return { recording, isStreamableAac: true };
+  } catch {
+    const fallbackOptions: Audio.RecordingOptions = {
+      ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
+      isMeteringEnabled: true,
+    };
+    const { recording } = await Audio.Recording.createAsync(
+      fallbackOptions,
+      onStatus,
+      intervalMs
+    );
+    return { recording, isStreamableAac: false };
+  }
 }
 
 export async function stopRecording(recording: Audio.Recording): Promise<string> {

@@ -22,6 +22,41 @@ function getMicLabel(voiceState: VoiceState, liveMode: boolean): string {
   return liveMode ? "Tap to Start Live" : "Tap to Speak";
 }
 
+function resolveLiveUserStatus(
+  liveTranscript: string | null,
+  voiceState: VoiceState,
+  audioLevel: number
+): string | null {
+  if (liveTranscript) return liveTranscript;
+  if (voiceState === "recording") {
+    return audioLevel > 0.25 ? "Speaking..." : "Listening for your voice...";
+  }
+  if (voiceState === "processing") return "Transcribing & thinking...";
+  return null;
+}
+
+function LiveTurnHeader(
+  props: Readonly<{ liveUserStatus: string | null; liveReply: string | null }>
+) {
+  if (!props.liveUserStatus && !props.liveReply) return null;
+  return (
+    <View style={styles.turnGroup}>
+      {props.liveUserStatus ? (
+        <View style={styles.userBubble}>
+          <Text style={styles.userBubbleLabel}>You (live)</Text>
+          <Text style={styles.userBubbleText}>{props.liveUserStatus}</Text>
+        </View>
+      ) : null}
+      {props.liveReply ? (
+        <View style={styles.assistantBubble}>
+          <Text style={styles.badge}>LIVE REPLY</Text>
+          <Text style={[styles.replyText, { marginTop: 4 }]}>{props.liveReply}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 export function VoiceTab(
   props: Readonly<{
     assistantName: string;
@@ -52,15 +87,11 @@ export function VoiceTab(
   }
 
   const meterWidthPct = `${Math.round(Math.max(0.06, props.audioLevel) * 100)}%` as const;
-
-  let liveUserStatus: string | null = null;
-  if (props.liveTranscript) {
-    liveUserStatus = props.liveTranscript;
-  } else if (props.voiceState === "recording") {
-    liveUserStatus = props.audioLevel > 0.25 ? "Speaking..." : "Listening for your voice...";
-  } else if (props.voiceState === "processing") {
-    liveUserStatus = "Transcribing & thinking...";
-  }
+  const liveUserStatus = resolveLiveUserStatus(
+    props.liveTranscript,
+    props.voiceState,
+    props.audioLevel
+  );
 
   return (
     <>
@@ -69,22 +100,7 @@ export function VoiceTab(
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.listContent}
         ListHeaderComponent={
-          liveUserStatus || props.liveReply ? (
-            <View style={styles.turnGroup}>
-              {liveUserStatus ? (
-                <View style={styles.userBubble}>
-                  <Text style={styles.userBubbleLabel}>You (live)</Text>
-                  <Text style={styles.userBubbleText}>{liveUserStatus}</Text>
-                </View>
-              ) : null}
-              {props.liveReply ? (
-                <View style={styles.assistantBubble}>
-                  <Text style={styles.badge}>LIVE REPLY</Text>
-                  <Text style={[styles.replyText, { marginTop: 4 }]}>{props.liveReply}</Text>
-                </View>
-              ) : null}
-            </View>
-          ) : null
+          <LiveTurnHeader liveUserStatus={liveUserStatus} liveReply={props.liveReply} />
         }
         ListEmptyComponent={
           <View style={styles.emptyState}>
