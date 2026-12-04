@@ -17,6 +17,14 @@ export async function startRecording(
   const options: Audio.RecordingOptions = {
     ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
     isMeteringEnabled: true,
+    android: {
+      extension: ".aac",
+      outputFormat: Audio.AndroidOutputFormat.AAC_ADTS,
+      audioEncoder: Audio.AndroidAudioEncoder.AAC,
+      sampleRate: 16000,
+      numberOfChannels: 1,
+      bitRate: 32000,
+    },
   };
 
   const onStatus = onMetering
@@ -51,6 +59,23 @@ export async function stopRecording(recording: Audio.Recording): Promise<string>
     throw new Error("Recorded audio URI was empty");
   }
   return uri;
+}
+
+export async function readRecordingChunk(
+  uri: string,
+  offset: number
+): Promise<{ base64: string; nextOffset: number } | null> {
+  const info = await FileSystem.getInfoAsync(uri);
+  if (!info.exists || typeof info.size !== "number" || info.size <= offset) {
+    return null;
+  }
+  const length = info.size - offset;
+  const base64 = await FileSystem.readAsStringAsync(uri, {
+    encoding: FileSystem.EncodingType.Base64,
+    position: offset,
+    length,
+  });
+  return { base64, nextOffset: info.size };
 }
 
 export async function playBase64Wav(audioBase64: string): Promise<void> {

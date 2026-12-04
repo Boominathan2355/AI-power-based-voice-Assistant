@@ -47,6 +47,7 @@ import {
 } from "./src/services/assistantApi";
 import {
   playBase64Wav,
+  readRecordingChunk,
   requestMicPermission,
   startRecording,
   stopRecording,
@@ -56,7 +57,11 @@ import {
   ensureNotificationPermission,
   scheduleTimerNotification,
 } from "./src/services/notificationService";
-import { sendTurnViaWebSocket } from "./src/services/wsVoiceClient";
+import {
+  openWsStreamingSession,
+  sendTurnViaWebSocket,
+  type WsStreamingSession,
+} from "./src/services/wsVoiceClient";
 import {
   DEFAULT_ASSISTANT_NAME,
   DEFAULT_SERVER_PLACEHOLDER,
@@ -184,6 +189,9 @@ export default function App() {
   const recordingRef = useRef<Audio.Recording | null>(null);
   const micStartingRef = useRef(false);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wsSessionRef = useRef<WsStreamingSession | null>(null);
+  const streamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const streamOffsetRef = useRef<number>(0);
   const liveModeRef = useRef(false);
   const speechDetectedRef = useRef(false);
   const silenceSinceRef = useRef<number | null>(null);
@@ -416,6 +424,54 @@ export default function App() {
     }
   }
 
+  function stopChunkStreaming(): void {
+    if (streamTimerRef.current) {
+      clearInterval(streamTimerRef.current);
+      streamTimerRef.current = null;
+    }
+  }
+
+  function startAndroidChunkStreaming(recording: Audio.Recording): void {
+    if (Platform.OS !== "android") return;
+    const recUri = recording.getURI();
+    if (!recUri) return;
+
+    streamOffsetRef.current = 0;
+    wsSessionRef.current?.abort();
+    wsSessionRef.current = openWsStreamingSession(
+      {
+        serverUrl: settings.serverUrl,
+        apiKey: settings.apiKey,
+        filename: "stream.aac",
+        sessionId: SESSION_ID,
+        languageMode: settings.languageMode,
+      },
+      {
+        onPartialTranscript: (text) => {
+          if (text) setLiveTranscript(text);
+        },
+        onTranscript: (text) => setLiveTranscript(text || "(silence)"),
+        onReply: ({ reply }) => setLiveReply(reply),
+      }
+    );
+
+    let reading = false;
+    streamTimerRef.current = setInterval(() => {
+      if (reading || !wsSessionRef.current) return;
+      reading = true;
+      void readRecordingChunk(recUri, streamOffsetRef.current)
+        .then((chunk) => {
+          if (!chunk) return;
+          streamOffsetRef.current = chunk.nextOffset;
+          wsSessionRef.current?.sendChunk(chunk.base64);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          reading = false;
+        });
+    }, 900);
+  }
+
   async function beginListening(): Promise<void> {
     if (micStartingRef.current) return;
     if (!isConfiguredServerUrl(settings.serverUrl)) {
@@ -434,6 +490,9 @@ export default function App() {
       silenceSinceRef.current = null;
       autoStoppingRef.current = false;
       setAudioLevel(0);
+      setLiveTranscript(null);
+      setLiveReply(null);
+      stopChunkStreaming();
 
       if (recordingRef.current) {
         try {
@@ -463,8 +522,12 @@ export default function App() {
           }
         }
       });
+      startAndroidChunkStreaming(recordingRef.current);
       setVoiceState("recording");
     } catch (err) {
+      stopChunkStreaming();
+      wsSessionRef.current?.abort();
+      wsSessionRef.current = null;
       setVoiceState("idle");
       setErrorMsg(err instanceof Error ? err.message : "Failed to start recording");
     } finally {
@@ -473,30 +536,43 @@ export default function App() {
   }
 
   async function submitRecordedTurn(activeRecording: Audio.Recording): Promise<void> {
+    stopChunkStreaming();
     setAudioLevel(0);
-    setLiveTranscript(null);
-    setLiveReply(null);
     setVoiceState("processing");
     let openedExternalApp = false;
+    const activeStream = wsSessionRef.current;
+    wsSessionRef.current = null;
+
     try {
       const audioUri = await stopRecording(activeRecording);
       let result;
       try {
-        result = await sendTurnViaWebSocket(
-          {
-            serverUrl: settings.serverUrl,
-            apiKey: settings.apiKey,
-            audioUri,
-            sessionId: SESSION_ID,
-            languageMode: settings.languageMode,
-          },
-          {
-            onTranscript: (text) => setLiveTranscript(text || "(silence)"),
-            onReply: ({ reply }) => setLiveReply(reply),
+        if (activeStream) {
+          const tail = await readRecordingChunk(audioUri, streamOffsetRef.current).catch(() => null);
+          if (tail) {
+            streamOffsetRef.current = tail.nextOffset;
+            activeStream.sendChunk(tail.base64);
           }
-        );
-        addAppLog("info", "voice_ws_ok", "Turn completed over WebSocket");
+          result = await activeStream.finish();
+          addAppLog("info", "voice_ws_stream_ok", "Mid-speech WebSocket stream completed");
+        } else {
+          result = await sendTurnViaWebSocket(
+            {
+              serverUrl: settings.serverUrl,
+              apiKey: settings.apiKey,
+              audioUri,
+              sessionId: SESSION_ID,
+              languageMode: settings.languageMode,
+            },
+            {
+              onTranscript: (text) => setLiveTranscript(text || "(silence)"),
+              onReply: ({ reply }) => setLiveReply(reply),
+            }
+          );
+          addAppLog("info", "voice_ws_ok", "Turn completed over WebSocket");
+        }
       } catch (wsErr) {
+        activeStream?.abort();
         const wsMsg = wsErr instanceof Error ? wsErr.message : "WS failed";
         addAppLog("warn", "voice_ws_fallback", `${wsMsg}; falling back to HTTP`);
         result = await sendVoiceTurn({

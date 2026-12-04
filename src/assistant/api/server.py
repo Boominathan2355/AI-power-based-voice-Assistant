@@ -12,6 +12,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -251,34 +252,31 @@ def _verify_ws_api_key(websocket: WebSocket, expected_key: str | None) -> bool:
     return bool(candidate and hmac.compare_digest(candidate, expected_key))
 
 
-async def _handle_ws_turn(
+_ERR_AUDIO_TOO_LARGE = "Audio exceeds size limit"
+
+
+@dataclass
+class _WsStreamState:
+    active: bool = False
+    buffer: bytearray = field(default_factory=bytearray)
+    suffix: str = ".aac"
+    session_id: str = "default"
+    language_mode: str = "auto"
+    include_audio: bool = True
+    transcribing_partial: bool = False
+
+
+async def _finalize_ws_audio(
     websocket: WebSocket,
-    payload: dict[str, Any],
-    cfg: Settings,
+    audio_bytes: bytes,
+    suffix: str,
+    session_id: str,
+    language_mode: str,
+    include_audio: bool,
     get_asr_service: Callable[[], ASRProtocol],
     get_tts_service: Callable[[], TTSProtocol],
     get_router_service: Callable[[], ActionRouter],
 ) -> None:
-    raw_b64 = str(payload.get("audio_base64") or "")
-    if not raw_b64:
-        await websocket.send_json({"type": "error", "detail": "Missing audio_base64"})
-        return
-    try:
-        audio_bytes = base64.b64decode(raw_b64, validate=True)
-    except Exception:
-        await websocket.send_json({"type": "error", "detail": "Invalid base64 audio"})
-        return
-    if len(audio_bytes) > cfg.api_max_audio_bytes:
-        await websocket.send_json({"type": "error", "detail": "Audio exceeds size limit"})
-        return
-
-    suffix = _safe_audio_suffix(str(payload.get("filename") or "turn.m4a"))
-    session_id = str(payload.get("session_id") or "default")[:64]
-    language_mode = str(payload.get("language_mode") or "auto")
-    if language_mode not in ("auto", "english", "tamil", "thanglish"):
-        language_mode = "auto"
-    include_audio = bool(payload.get("include_audio", True))
-
     await websocket.send_json({"type": "status", "stage": "transcribing"})
     transcript, language = await asyncio.to_thread(
         _transcribe_upload_bytes,
@@ -320,6 +318,189 @@ async def _handle_ws_turn(
     await websocket.send_json({"type": "audio", "audio_base64": audio_b64})
 
 
+async def _handle_ws_turn(
+    websocket: WebSocket,
+    payload: dict[str, Any],
+    cfg: Settings,
+    get_asr_service: Callable[[], ASRProtocol],
+    get_tts_service: Callable[[], TTSProtocol],
+    get_router_service: Callable[[], ActionRouter],
+) -> None:
+    raw_b64 = str(payload.get("audio_base64") or "")
+    if not raw_b64:
+        await websocket.send_json({"type": "error", "detail": "Missing audio_base64"})
+        return
+    try:
+        audio_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        await websocket.send_json({"type": "error", "detail": "Invalid base64 audio"})
+        return
+    if len(audio_bytes) > cfg.api_max_audio_bytes:
+        await websocket.send_json({"type": "error", "detail": _ERR_AUDIO_TOO_LARGE})
+        return
+
+    suffix = _safe_audio_suffix(str(payload.get("filename") or "turn.m4a"))
+    session_id = str(payload.get("session_id") or "default")[:64]
+    language_mode = str(payload.get("language_mode") or "auto")
+    if language_mode not in ("auto", "english", "tamil", "thanglish"):
+        language_mode = "auto"
+    include_audio = bool(payload.get("include_audio", True))
+
+    await _finalize_ws_audio(
+        websocket,
+        audio_bytes,
+        suffix,
+        session_id,
+        language_mode,
+        include_audio,
+        get_asr_service,
+        get_tts_service,
+        get_router_service,
+    )
+
+
+async def _handle_ws_stream_chunk(
+    websocket: WebSocket,
+    msg: dict[str, Any],
+    state: _WsStreamState,
+    cfg: Settings,
+    get_asr_service: Callable[[], ASRProtocol],
+) -> None:
+    if not state.active:
+        return
+    raw_b64 = str(msg.get("audio_base64") or "")
+    if not raw_b64:
+        return
+    try:
+        chunk = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        return
+    if len(state.buffer) + len(chunk) > cfg.api_max_audio_bytes:
+        await websocket.send_json({"type": "error", "detail": _ERR_AUDIO_TOO_LARGE})
+        state.active = False
+        state.buffer.clear()
+        return
+    state.buffer.extend(chunk)
+    if state.transcribing_partial or len(state.buffer) < 2048:
+        return
+    state.transcribing_partial = True
+    try:
+        snapshot = bytes(state.buffer)
+        partial_text, partial_lang = await asyncio.to_thread(
+            _transcribe_upload_bytes,
+            get_asr_service(),
+            snapshot,
+            state.suffix,
+            language_mode=state.language_mode,
+        )
+        if partial_text:
+            await websocket.send_json(
+                {
+                    "type": "partial_transcript",
+                    "transcript": partial_text,
+                    "language": partial_lang,
+                }
+            )
+    except Exception:
+        pass
+    finally:
+        state.transcribing_partial = False
+
+
+async def _handle_ws_stream_end(
+    websocket: WebSocket,
+    msg: dict[str, Any],
+    state: _WsStreamState,
+    cfg: Settings,
+    get_asr_service: Callable[[], ASRProtocol],
+    get_tts_service: Callable[[], TTSProtocol],
+    get_router_service: Callable[[], ActionRouter],
+    log_buffer: deque[dict[str, str]],
+) -> None:
+    raw_b64 = str(msg.get("audio_base64") or "")
+    if raw_b64:
+        try:
+            audio_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            await websocket.send_json({"type": "error", "detail": "Invalid base64 audio"})
+            state.active = False
+            state.buffer.clear()
+            return
+    else:
+        audio_bytes = bytes(state.buffer)
+
+    state.active = False
+    state.buffer.clear()
+    if not audio_bytes:
+        await websocket.send_json({"type": "error", "detail": "Empty audio stream"})
+        return
+    if len(audio_bytes) > cfg.api_max_audio_bytes:
+        await websocket.send_json({"type": "error", "detail": _ERR_AUDIO_TOO_LARGE})
+        return
+
+    await _finalize_ws_audio(
+        websocket,
+        audio_bytes,
+        state.suffix,
+        state.session_id,
+        state.language_mode,
+        state.include_audio,
+        get_asr_service,
+        get_tts_service,
+        get_router_service,
+    )
+    _append_server_log(log_buffer, "INFO", "ws_stream_turn", "Streamed turn completed")
+
+
+async def _dispatch_ws_message(
+    websocket: WebSocket,
+    msg: dict[str, Any],
+    state: _WsStreamState,
+    cfg: Settings,
+    get_asr_service: Callable[[], ASRProtocol],
+    get_tts_service: Callable[[], TTSProtocol],
+    get_router_service: Callable[[], ActionRouter],
+    log_buffer: deque[dict[str, str]],
+) -> None:
+    msg_type = str(msg.get("type") or "")
+    if msg_type == "ping":
+        await websocket.send_json({"type": "pong"})
+        return
+    if msg_type == "start":
+        lang = str(msg.get("language_mode") or "auto")
+        state.active = True
+        state.buffer.clear()
+        state.suffix = _safe_audio_suffix(str(msg.get("filename") or "stream.aac"))
+        state.session_id = str(msg.get("session_id") or "default")[:64]
+        state.language_mode = lang if lang in ("auto", "english", "tamil", "thanglish") else "auto"
+        state.include_audio = bool(msg.get("include_audio", True))
+        return
+    if msg_type == "chunk":
+        await _handle_ws_stream_chunk(websocket, msg, state, cfg, get_asr_service)
+        return
+    if msg_type == "end":
+        await _handle_ws_stream_end(
+            websocket,
+            msg,
+            state,
+            cfg,
+            get_asr_service,
+            get_tts_service,
+            get_router_service,
+            log_buffer,
+        )
+        return
+    await _handle_ws_turn(
+        websocket,
+        msg,
+        cfg,
+        get_asr_service,
+        get_tts_service,
+        get_router_service,
+    )
+    _append_server_log(log_buffer, "INFO", "ws_turn", "Turn streamed")
+
+
 async def _run_ws_session(
     websocket: WebSocket,
     cfg: Settings,
@@ -334,23 +515,21 @@ async def _run_ws_session(
         return
     await websocket.accept()
     _append_server_log(log_buffer, "INFO", "ws_connected", "Mobile WebSocket opened")
+    state = _WsStreamState()
     try:
         while True:
             msg = await websocket.receive_json()
-            if not isinstance(msg, dict):
-                continue
-            if msg.get("type") == "ping":
-                await websocket.send_json({"type": "pong"})
-                continue
-            await _handle_ws_turn(
-                websocket,
-                msg,
-                cfg,
-                get_asr_service,
-                get_tts_service,
-                get_router_service,
-            )
-            _append_server_log(log_buffer, "INFO", "ws_turn", "Turn streamed")
+            if isinstance(msg, dict):
+                await _dispatch_ws_message(
+                    websocket,
+                    msg,
+                    state,
+                    cfg,
+                    get_asr_service,
+                    get_tts_service,
+                    get_router_service,
+                    log_buffer,
+                )
     except WebSocketDisconnect:
         return
 
