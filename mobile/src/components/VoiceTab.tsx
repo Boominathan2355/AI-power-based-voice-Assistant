@@ -29,7 +29,9 @@ export function VoiceTab(
     voiceState: VoiceState;
     liveMode: boolean;
     audioLevel: number;
-    speakingText: string | null;
+    liveTranscript: string | null;
+  liveReply: string | null;
+  speakingText: string | null;
     allowedLanguages: readonly LanguageMode[];
     languageMode: LanguageMode;
     onSelectLanguage: (mode: LanguageMode) => void;
@@ -52,7 +54,9 @@ export function VoiceTab(
   const meterWidthPct = `${Math.round(Math.max(0.06, props.audioLevel) * 100)}%` as const;
 
   let liveUserStatus: string | null = null;
-  if (props.voiceState === "recording") {
+  if (props.liveTranscript) {
+    liveUserStatus = props.liveTranscript;
+  } else if (props.voiceState === "recording") {
     liveUserStatus = props.audioLevel > 0.25 ? "Speaking..." : "Listening for your voice...";
   } else if (props.voiceState === "processing") {
     liveUserStatus = "Transcribing & thinking...";
@@ -65,12 +69,20 @@ export function VoiceTab(
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.listContent}
         ListHeaderComponent={
-          liveUserStatus ? (
+          liveUserStatus || props.liveReply ? (
             <View style={styles.turnGroup}>
-              <View style={styles.userBubble}>
-                <Text style={styles.userBubbleLabel}>You (live)</Text>
-                <Text style={styles.userBubbleText}>{liveUserStatus}</Text>
-              </View>
+              {liveUserStatus ? (
+                <View style={styles.userBubble}>
+                  <Text style={styles.userBubbleLabel}>You (live)</Text>
+                  <Text style={styles.userBubbleText}>{liveUserStatus}</Text>
+                </View>
+              ) : null}
+              {props.liveReply ? (
+                <View style={styles.assistantBubble}>
+                  <Text style={styles.badge}>LIVE REPLY</Text>
+                  <Text style={[styles.replyText, { marginTop: 4 }]}>{props.liveReply}</Text>
+                </View>
+              ) : null}
             </View>
           ) : null
         }
@@ -168,7 +180,9 @@ export function VoiceTab(
             onPress={handleSubmit}
             disabled={!draftText.trim() || isBusy || props.voiceState === "recording"}
           >
-            <Text style={styles.modalBtnText}>Send</Text>
+            <Text style={styles.modalBtnText}>
+              {props.voiceState === "processing" ? "Sending..." : "Send"}
+            </Text>
           </Pressable>
         </View>
 

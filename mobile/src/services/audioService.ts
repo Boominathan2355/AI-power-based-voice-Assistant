@@ -64,24 +64,23 @@ export async function playBase64Wav(audioBase64: string): Promise<void> {
     encoding: FileSystem.EncodingType.Base64,
   });
 
-  const { sound } = await Audio.Sound.createAsync(
-    { uri: fileUri },
-    { shouldPlay: true }
-  );
+  let soundRef: Audio.Sound | null = null;
 
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     let settled = false;
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(safetyTimer);
-      void sound.unloadAsync().catch(() => undefined);
+      if (soundRef) {
+        void soundRef.unloadAsync().catch(() => undefined);
+      }
       void FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
       resolve();
     };
 
-    const safetyTimer = setTimeout(finish, 30000);
-    sound.setOnPlaybackStatusUpdate((status: AVPlaybackStatus) => {
+    const safetyTimer = setTimeout(finish, 15000);
+    const onStatus = (status: AVPlaybackStatus) => {
       if (!status.isLoaded) {
         if (status.error) finish();
         return;
@@ -89,6 +88,22 @@ export async function playBase64Wav(audioBase64: string): Promise<void> {
       if (status.didJustFinish) {
         finish();
       }
-    });
+    };
+
+    void Audio.Sound.createAsync({ uri: fileUri }, { shouldPlay: true }, onStatus)
+      .then(({ sound }) => {
+        soundRef = sound;
+        if (settled) {
+          void sound.unloadAsync().catch(() => undefined);
+        }
+      })
+      .catch((err) => {
+        clearTimeout(safetyTimer);
+        void FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
+        if (!settled) {
+          settled = true;
+          reject(err instanceof Error ? err : new Error("Audio playback failed"));
+        }
+      });
   });
 }

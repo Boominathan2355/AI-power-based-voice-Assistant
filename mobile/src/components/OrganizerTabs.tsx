@@ -2,19 +2,27 @@ import React from "react";
 import { FlatList, Pressable, Text, TextInput, View } from "react-native";
 
 import { styles } from "../styles";
-import type { ContactItem, CreationItem, ExpenseItem, ReminderItem, TodoItem } from "../types";
+import type {
+  ContactItem,
+  CreationItem,
+  ExpenseItem,
+  LogEntry,
+  ReminderItem,
+  TodoItem,
+} from "../types";
 
 function DeleteRowCard(
   props: Readonly<{
     children: React.ReactNode;
+    busy?: boolean;
     onDelete: () => void;
   }>
 ) {
   return (
     <View style={styles.rowCard}>
       {props.children}
-      <Pressable onPress={props.onDelete}>
-        <Text style={styles.deleteText}>Delete</Text>
+      <Pressable onPress={props.onDelete} disabled={props.busy}>
+        <Text style={styles.deleteText}>{props.busy ? "..." : "Delete"}</Text>
       </Pressable>
     </View>
   );
@@ -24,6 +32,7 @@ export function TodosTab(
   props: Readonly<{
     todos: TodoItem[];
     newTodo: string;
+    busy: boolean;
     onChangeNewTodo: (val: string) => void;
     onAdd: () => void;
     onToggle: (item: TodoItem) => void;
@@ -39,9 +48,14 @@ export function TodosTab(
           onChangeText={props.onChangeNewTodo}
           placeholder="New task..."
           placeholderTextColor="#666"
+          editable={!props.busy}
         />
-        <Pressable style={styles.addBtn} onPress={props.onAdd}>
-          <Text style={styles.modalBtnText}>Add</Text>
+        <Pressable
+          style={[styles.addBtn, props.busy && styles.micBusy]}
+          onPress={props.onAdd}
+          disabled={props.busy}
+        >
+          <Text style={styles.modalBtnText}>{props.busy ? "Saving..." : "Add"}</Text>
         </Pressable>
       </View>
       <FlatList
@@ -49,8 +63,8 @@ export function TodosTab(
         keyExtractor={(item) => String(item.id)}
         contentContainerStyle={styles.listContent}
         renderItem={({ item }) => (
-          <DeleteRowCard onDelete={() => props.onDelete(item.id)}>
-            <Pressable style={{ flex: 1 }} onPress={() => props.onToggle(item)}>
+          <DeleteRowCard busy={props.busy} onDelete={() => props.onDelete(item.id)}>
+            <Pressable style={{ flex: 1 }} onPress={() => props.onToggle(item)} disabled={props.busy}>
               <Text style={[styles.rowTitle, item.done && styles.doneText]}>
                 {item.done ? "[x] " : "[ ] "}
                 {item.title}
@@ -66,6 +80,7 @@ export function TodosTab(
 export function RemindersTab(
   props: Readonly<{
     reminders: ReminderItem[];
+    busy: boolean;
     onToggle: (item: ReminderItem) => void;
     onDelete: (id: number) => void;
   }>
@@ -79,8 +94,8 @@ export function RemindersTab(
         <Text style={styles.emptyText}>No reminders yet. Say &quot;Remind me at 8 PM to...&quot;</Text>
       }
       renderItem={({ item }) => (
-        <DeleteRowCard onDelete={() => props.onDelete(item.id)}>
-          <Pressable style={{ flex: 1 }} onPress={() => props.onToggle(item)}>
+        <DeleteRowCard busy={props.busy} onDelete={() => props.onDelete(item.id)}>
+          <Pressable style={{ flex: 1 }} onPress={() => props.onToggle(item)} disabled={props.busy}>
             <Text style={[styles.rowTitle, item.done && styles.doneText]}>
               {item.done ? "[x] " : "[ ] "}
               {item.title}
@@ -98,6 +113,7 @@ export function ExpensesTab(
     expenses: ExpenseItem[];
     amount: string;
     description: string;
+    busy: boolean;
     onChangeAmount: (val: string) => void;
     onChangeDescription: (val: string) => void;
     onAdd: () => void;
@@ -114,6 +130,7 @@ export function ExpensesTab(
           placeholder="Amount"
           placeholderTextColor="#666"
           keyboardType="numeric"
+          editable={!props.busy}
         />
         <TextInput
           style={[styles.input, { flex: 1, marginBottom: 0 }]}
@@ -121,9 +138,14 @@ export function ExpensesTab(
           onChangeText={props.onChangeDescription}
           placeholder="Item (e.g. Lunch)"
           placeholderTextColor="#666"
+          editable={!props.busy}
         />
-        <Pressable style={styles.addBtn} onPress={props.onAdd}>
-          <Text style={styles.modalBtnText}>Add</Text>
+        <Pressable
+          style={[styles.addBtn, props.busy && styles.micBusy]}
+          onPress={props.onAdd}
+          disabled={props.busy}
+        >
+          <Text style={styles.modalBtnText}>{props.busy ? "Saving..." : "Add"}</Text>
         </Pressable>
       </View>
       <FlatList
@@ -134,7 +156,7 @@ export function ExpensesTab(
           <Text style={styles.emptyText}>No expenses yet. Say &quot;Spent 200 on lunch&quot;.</Text>
         }
         renderItem={({ item }) => (
-          <DeleteRowCard onDelete={() => props.onDelete(item.id)}>
+          <DeleteRowCard busy={props.busy} onDelete={() => props.onDelete(item.id)}>
             <View style={{ flex: 1 }}>
               <Text style={styles.rowTitle}>
                 {item.amount} — {item.description}
@@ -152,6 +174,7 @@ export function StudioTab(
   props: Readonly<{
     creations: CreationItem[];
     filter: "all" | "story" | "song" | "idea";
+    busy: boolean;
     onChangeFilter: (next: "all" | "story" | "song" | "idea") => void;
     onDelete: (id: number) => void;
   }>
@@ -188,8 +211,8 @@ export function StudioTab(
           <View style={styles.card}>
             <View style={styles.cardTop}>
               <Text style={styles.badge}>{item.kind}</Text>
-              <Pressable onPress={() => props.onDelete(item.id)}>
-                <Text style={styles.deleteText}>Delete</Text>
+              <Pressable onPress={() => props.onDelete(item.id)} disabled={props.busy}>
+                <Text style={styles.deleteText}>{props.busy ? "..." : "Delete"}</Text>
               </Pressable>
             </View>
             <Text style={styles.rowTitle}>{item.title}</Text>
@@ -206,6 +229,7 @@ export function ContactsTab(
     contacts: ContactItem[];
     contactName: string;
     contactPhone: string;
+    busy: boolean;
     onChangeName: (val: string) => void;
     onChangePhone: (val: string) => void;
     onSave: () => void;
@@ -221,6 +245,7 @@ export function ContactsTab(
           onChangeText={props.onChangeName}
           placeholder="Name (e.g. Mom)"
           placeholderTextColor="#666"
+          editable={!props.busy}
         />
         <View style={styles.composerRow}>
           <TextInput
@@ -230,9 +255,14 @@ export function ContactsTab(
             placeholder="Phone number"
             placeholderTextColor="#666"
             keyboardType="phone-pad"
+            editable={!props.busy}
           />
-          <Pressable style={styles.addBtn} onPress={props.onSave}>
-            <Text style={styles.modalBtnText}>Save</Text>
+          <Pressable
+            style={[styles.addBtn, props.busy && styles.micBusy]}
+            onPress={props.onSave}
+            disabled={props.busy}
+          >
+            <Text style={styles.modalBtnText}>{props.busy ? "Saving..." : "Save"}</Text>
           </Pressable>
         </View>
       </View>
@@ -241,12 +271,94 @@ export function ContactsTab(
         keyExtractor={(item) => String(item.id)}
         contentContainerStyle={styles.listContent}
         renderItem={({ item }) => (
-          <DeleteRowCard onDelete={() => props.onDelete(item.id)}>
+          <DeleteRowCard busy={props.busy} onDelete={() => props.onDelete(item.id)}>
             <View style={{ flex: 1 }}>
               <Text style={styles.rowTitle}>{item.name}</Text>
               <Text style={styles.timestamp}>{item.phone}</Text>
             </View>
           </DeleteRowCard>
+        )}
+      />
+    </View>
+  );
+}
+
+function getLogLevelStyle(level: string) {
+  if (level === "error") return styles.logLevelError;
+  if (level === "warn" || level === "warning") return styles.logLevelWarn;
+  return styles.logLevelInfo;
+}
+
+export function LogsTab(
+  props: Readonly<{
+    source: "app" | "server";
+    appLogs: LogEntry[];
+    serverLogs: LogEntry[];
+    loading: boolean;
+    onChangeSource: (source: "app" | "server") => void;
+    onRefreshServer: () => void;
+    onClearAppLogs: () => void;
+  }>
+) {
+  const entries = props.source === "app" ? props.appLogs : props.serverLogs;
+
+  return (
+    <View style={styles.tabBody}>
+      <View style={styles.inlineRow}>
+        {(["app", "server"] as const).map((src) => {
+          const active = props.source === src;
+          return (
+            <Pressable
+              key={src}
+              style={[styles.settingsBtn, active && styles.settingsBtnActive]}
+              onPress={() => props.onChangeSource(src)}
+            >
+              <Text style={styles.settingsBtnText}>
+                {src === "app" ? "App Logs" : "Server Logs"}
+              </Text>
+            </Pressable>
+          );
+        })}
+        <View style={{ flex: 1 }} />
+        {props.source === "server" ? (
+          <Pressable
+            style={[styles.settingsBtn, props.loading && styles.micBusy]}
+            onPress={props.onRefreshServer}
+            disabled={props.loading}
+          >
+            <Text style={styles.settingsBtnText}>{props.loading ? "Loading..." : "Refresh"}</Text>
+          </Pressable>
+        ) : (
+          <Pressable style={styles.settingsBtn} onPress={props.onClearAppLogs}>
+            <Text style={styles.settingsBtnText}>Clear</Text>
+          </Pressable>
+        )}
+      </View>
+
+      <FlatList
+        data={entries}
+        keyExtractor={(item, idx) => item.id ?? `${item.time}-${item.event}-${idx}`}
+        contentContainerStyle={styles.listContent}
+        ListEmptyComponent={
+          <Text style={styles.emptyText}>
+            {props.source === "app"
+              ? "No app logs yet. Voice turns, health checks, and errors appear here."
+              : "No server logs fetched. Tap Refresh to load recent logs from /api/v1/logs."}
+          </Text>
+        }
+        renderItem={({ item }) => (
+          <View style={styles.logCard}>
+            <View style={styles.logHeader}>
+              <Text style={[styles.logLevelBadge, getLogLevelStyle(item.level)]}>
+                {item.level.toUpperCase()}
+              </Text>
+              <Text style={styles.logEvent} numberOfLines={1}>
+                {item.event}
+              </Text>
+              <Text style={styles.logTime}>{item.time}</Text>
+            </View>
+            {item.detail ? <Text style={styles.logDetail}>{item.detail}</Text> : null}
+          </View>
         )}
       />
     </View>

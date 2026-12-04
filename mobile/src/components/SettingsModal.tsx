@@ -9,6 +9,9 @@ export function SettingsModal(
     draftName: string;
     draftUrl: string;
     draftKey: string;
+    saving: boolean;
+    clearing: boolean;
+    modalError: string | null;
     onChangeName: (val: string) => void;
     onChangeUrl: (val: string) => void;
     onChangeKey: (val: string) => void;
@@ -17,11 +20,18 @@ export function SettingsModal(
     onSave: () => void;
   }>
 ) {
+  const busy = props.saving || props.clearing;
   return (
     <Modal visible={props.visible} animationType="slide" transparent>
       <View style={styles.modalBackdrop}>
         <View style={styles.modalCard}>
           <Text style={styles.modalTitle}>Assistant & Server Settings</Text>
+
+          {props.modalError ? (
+            <View style={[styles.errorBanner, { borderRadius: 8, marginBottom: 12 }]}>
+              <Text style={styles.errorText}>{props.modalError}</Text>
+            </View>
+          ) : null}
 
           <Text style={styles.label}>Assistant Name</Text>
           <TextInput
@@ -30,6 +40,7 @@ export function SettingsModal(
             onChangeText={props.onChangeName}
             placeholder="e.g. Jarvis, Nova, Buddy"
             placeholderTextColor="#666"
+            editable={!busy}
           />
 
           <Text style={styles.label}>Intabox Server URL</Text>
@@ -41,6 +52,7 @@ export function SettingsModal(
             placeholderTextColor="#666"
             autoCapitalize="none"
             autoCorrect={false}
+            editable={!busy}
           />
 
           <Text style={styles.label}>API Key (ASSISTANT_API_KEY)</Text>
@@ -53,17 +65,34 @@ export function SettingsModal(
             autoCapitalize="none"
             autoCorrect={false}
             secureTextEntry
+            editable={!busy}
           />
 
           <View style={styles.modalActions}>
-            <Pressable style={[styles.modalBtn, styles.dangerBtn]} onPress={props.onClearMemory}>
-              <Text style={styles.modalBtnText}>Clear Memory</Text>
+            <Pressable
+              style={[styles.modalBtn, styles.dangerBtn, busy && styles.micBusy]}
+              onPress={props.onClearMemory}
+              disabled={busy}
+            >
+              <Text style={styles.modalBtnText}>
+                {props.clearing ? "Clearing..." : "Clear Memory"}
+              </Text>
             </Pressable>
-            <Pressable style={[styles.modalBtn, styles.cancelBtn]} onPress={props.onCancel}>
+            <Pressable
+              style={[styles.modalBtn, styles.cancelBtn]}
+              onPress={props.onCancel}
+              disabled={busy}
+            >
               <Text style={styles.modalBtnText}>Cancel</Text>
             </Pressable>
-            <Pressable style={[styles.modalBtn, styles.saveBtn]} onPress={props.onSave}>
-              <Text style={styles.modalBtnText}>Save & Test</Text>
+            <Pressable
+              style={[styles.modalBtn, styles.saveBtn, busy && styles.micBusy]}
+              onPress={props.onSave}
+              disabled={busy}
+            >
+              <Text style={styles.modalBtnText}>
+                {props.saving ? "Saving..." : "Save & Test"}
+              </Text>
             </Pressable>
           </View>
         </View>

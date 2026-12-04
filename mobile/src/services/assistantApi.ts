@@ -3,6 +3,7 @@ import type {
   CreationItem,
   ExpenseItem,
   HealthResponse,
+  LogEntry,
   ReminderItem,
   TodoItem,
   TurnResponse,
@@ -21,6 +22,20 @@ function normalizeBaseUrl(serverUrl: string): string {
 function buildAuthHeaders(apiKey: string): Record<string, string> {
   const trimmed = apiKey.trim();
   return trimmed ? { "X-API-Key": trimmed } : {};
+}
+
+function formatHttpError(status: number, rawBody: string): string {
+  if (status === 502 || status === 503 || status === 504) {
+    return `Server unreachable (HTTP ${status}). Make sure assistant-api is running on port 8080.`;
+  }
+  if (status === 401) {
+    return "Invalid or missing API key (HTTP 401). Check Settings.";
+  }
+  const trimmed = rawBody.trim();
+  if (!trimmed || trimmed.startsWith("<")) {
+    return `Server error (HTTP ${status})`;
+  }
+  return `Server error (${status}): ${trimmed.slice(0, 160)}`;
 }
 
 async function apiJson<T>(
@@ -48,7 +63,7 @@ async function apiJson<T>(
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
-      throw new Error(detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`);
+      throw new Error(formatHttpError(response.status, detail));
     }
     return (await response.json()) as T;
   } finally {
@@ -67,7 +82,8 @@ export async function checkHealth(serverUrl: string): Promise<HealthResponse> {
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`Health check failed (HTTP ${response.status})`);
+      const detail = await response.text().catch(() => "");
+      throw new Error(formatHttpError(response.status, detail));
     }
     return (await response.json()) as HealthResponse;
   } finally {
@@ -115,9 +131,7 @@ export async function sendVoiceTurn(params: {
 
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
-      throw new Error(
-        detail ? `Server error (${response.status}): ${detail}` : `HTTP ${response.status}`
-      );
+      throw new Error(formatHttpError(response.status, detail));
     }
 
     return (await response.json()) as TurnResponse;
@@ -252,6 +266,10 @@ export function fetchCreations(
 
 export function deleteCreation(serverUrl: string, apiKey: string, id: number): Promise<unknown> {
   return deleteResource(serverUrl, apiKey, "creations", id);
+}
+
+export function fetchServerLogs(serverUrl: string, apiKey: string): Promise<LogEntry[]> {
+  return apiJson<LogEntry[]>(serverUrl, apiKey, "/api/v1/logs");
 }
 
 export function clearSessionMemory(

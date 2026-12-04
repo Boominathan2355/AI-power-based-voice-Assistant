@@ -9,6 +9,7 @@ import io
 import re
 import tempfile
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +18,18 @@ from typing import Annotated, Any
 import soundfile as sf
 import structlog
 import uvicorn
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
@@ -37,6 +49,23 @@ logger = structlog.get_logger(__name__)
 
 _SAFE_SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
 _NOT_FOUND_RESPONSE: dict[int | str, dict[str, Any]] = {404: {"description": "Not found"}}
+_MAX_LOG_ENTRIES = 100
+
+
+def _append_server_log(
+    log_buffer: deque[dict[str, str]],
+    level: str,
+    event: str,
+    detail: str = "",
+) -> None:
+    log_buffer.appendleft(
+        {
+            "time": time.strftime("%H:%M:%S"),
+            "level": level,
+            "event": event,
+            "detail": detail,
+        }
+    )
 
 
 class ASRResponse(BaseModel):
@@ -211,6 +240,121 @@ def _build_turn_response(
     )
 
 
+def _verify_ws_api_key(websocket: WebSocket, expected_key: str | None) -> bool:
+    if not expected_key:
+        return True
+    candidate = (
+        websocket.headers.get("x-api-key")
+        or _extract_bearer_token(websocket.headers.get("authorization"))
+        or websocket.query_params.get("api_key")
+    )
+    return bool(candidate and hmac.compare_digest(candidate, expected_key))
+
+
+async def _handle_ws_turn(
+    websocket: WebSocket,
+    payload: dict[str, Any],
+    cfg: Settings,
+    get_asr_service: Callable[[], ASRProtocol],
+    get_tts_service: Callable[[], TTSProtocol],
+    get_router_service: Callable[[], ActionRouter],
+) -> None:
+    raw_b64 = str(payload.get("audio_base64") or "")
+    if not raw_b64:
+        await websocket.send_json({"type": "error", "detail": "Missing audio_base64"})
+        return
+    try:
+        audio_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        await websocket.send_json({"type": "error", "detail": "Invalid base64 audio"})
+        return
+    if len(audio_bytes) > cfg.api_max_audio_bytes:
+        await websocket.send_json({"type": "error", "detail": "Audio exceeds size limit"})
+        return
+
+    suffix = _safe_audio_suffix(str(payload.get("filename") or "turn.m4a"))
+    session_id = str(payload.get("session_id") or "default")[:64]
+    language_mode = str(payload.get("language_mode") or "auto")
+    if language_mode not in ("auto", "english", "tamil", "thanglish"):
+        language_mode = "auto"
+    include_audio = bool(payload.get("include_audio", True))
+
+    await websocket.send_json({"type": "status", "stage": "transcribing"})
+    transcript, language = await asyncio.to_thread(
+        _transcribe_upload_bytes,
+        get_asr_service(),
+        audio_bytes,
+        suffix,
+        language_mode=language_mode,
+    )
+    await websocket.send_json(
+        {"type": "transcript", "transcript": transcript, "language": language}
+    )
+
+    await websocket.send_json({"type": "status", "stage": "thinking"})
+    resolution = await asyncio.to_thread(
+        get_router_service().resolve,
+        transcript,
+        session_id=session_id,
+        language_mode=language_mode,
+    )
+    actions_list = resolution.actions or ([resolution.action] if resolution.action else [])
+    await websocket.send_json(
+        {
+            "type": "reply",
+            "command": resolution.command,
+            "reply": resolution.reply,
+            "action": resolution.action,
+            "actions": actions_list,
+        }
+    )
+
+    audio_b64: str | None = None
+    if include_audio and resolution.reply:
+        wav_bytes = await asyncio.to_thread(
+            get_tts_service().synthesize_wav_bytes,
+            resolution.reply,
+        )
+        if wav_bytes:
+            audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+    await websocket.send_json({"type": "audio", "audio_base64": audio_b64})
+
+
+async def _run_ws_session(
+    websocket: WebSocket,
+    cfg: Settings,
+    get_asr_service: Callable[[], ASRProtocol],
+    get_tts_service: Callable[[], TTSProtocol],
+    get_router_service: Callable[[], ActionRouter],
+    log_buffer: deque[dict[str, str]],
+) -> None:
+    """Authenticate and loop over WebSocket voice turns until disconnect."""
+    if not _verify_ws_api_key(websocket, cfg.api_key):
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    _append_server_log(log_buffer, "INFO", "ws_connected", "Mobile WebSocket opened")
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("type") == "ping":
+                await websocket.send_json({"type": "pong"})
+                continue
+            await _handle_ws_turn(
+                websocket,
+                msg,
+                cfg,
+                get_asr_service,
+                get_tts_service,
+                get_router_service,
+            )
+            _append_server_log(log_buffer, "INFO", "ws_turn", "Turn streamed")
+    except WebSocketDisconnect:
+        return
+
+
 def _register_voice_routes(
     app: FastAPI,
     cfg: Settings,
@@ -218,6 +362,7 @@ def _register_voice_routes(
     get_asr_service: Callable[[], ASRProtocol],
     get_tts_service: Callable[[], TTSProtocol],
     get_router_service: Callable[[], ActionRouter],
+    log_buffer: deque[dict[str, str]],
 ) -> None:
     @app.post("/api/v1/asr", dependencies=[auth_dep])
     async def transcribe_audio(
@@ -286,12 +431,19 @@ def _register_voice_routes(
             )
 
         result = await asyncio.to_thread(_run_turn)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        _append_server_log(
+            log_buffer,
+            "INFO",
+            "http_turn",
+            f"cmd={result.command} lang={result.language} {elapsed_ms}ms",
+        )
         logger.info(
             "api_turn_completed",
             command=result.command,
             language=result.language,
             has_action=result.action is not None,
-            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+            elapsed_ms=elapsed_ms,
         )
         return result
 
@@ -310,12 +462,31 @@ def _register_voice_routes(
                 language_mode=payload.language_mode,
             )
         )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        _append_server_log(
+            log_buffer,
+            "INFO",
+            "http_chat",
+            f"cmd={result.command} {elapsed_ms}ms",
+        )
         logger.info(
             "api_chat_completed",
             command=result.command,
-            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+            elapsed_ms=elapsed_ms,
         )
         return result
+
+    @app.websocket("/api/v1/ws/turn")
+    async def websocket_voice_turn(websocket: WebSocket) -> None:
+        """Stream progressive ASR -> Router/Brain -> TTS events over WebSocket."""
+        await _run_ws_session(
+            websocket,
+            cfg,
+            get_asr_service,
+            get_tts_service,
+            get_router_service,
+            log_buffer,
+        )
 
 
 def _register_todo_reminder_routes(
@@ -641,6 +812,8 @@ def create_app(
         brain=brain,
         db=db,
     )
+    log_buffer: deque[dict[str, str]] = deque(maxlen=_MAX_LOG_ENTRIES)
+    _append_server_log(log_buffer, "INFO", "server_ready", f"llm={cfg.llm_provider}")
     app = FastAPI(
         title="Voice Assistant Mobile API",
         version="0.2.0",
@@ -666,6 +839,12 @@ def create_app(
         }
 
     auth_dep = _make_auth_dependency(cfg.api_key)
+
+    @app.get("/api/v1/logs", dependencies=[auth_dep])
+    async def get_recent_logs() -> list[dict[str, str]]:
+        """Return recent server API/WebSocket events."""
+        return list(log_buffer)
+
     _register_voice_routes(
         app,
         cfg,
@@ -673,6 +852,7 @@ def create_app(
         container.get_asr,
         container.get_tts,
         container.get_router,
+        log_buffer,
     )
     _register_todo_reminder_routes(app, auth_dep, container.db)
     _register_contact_note_routes(app, auth_dep, container.db)

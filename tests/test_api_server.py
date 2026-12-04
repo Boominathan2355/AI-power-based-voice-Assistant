@@ -237,3 +237,39 @@ def test_chat_text_endpoint() -> None:
     assert body["reply"] == "It is 10:00 AM"
     assert body["audio_base64"] is None
 
+
+def test_websocket_voice_turn_streams_stages() -> None:
+    """WebSocket /api/v1/ws/turn streams status, transcript, reply, and audio."""
+    client = _make_client(api_key="secret-token", asr_text="what time is it")
+    audio_b64 = base64.b64encode(b"fake-audio-bytes").decode("ascii")
+
+    with client.websocket_connect("/api/v1/ws/turn?api_key=secret-token") as ws:
+        ws.send_json({"type": "ping"})
+        assert ws.receive_json() == {"type": "pong"}
+
+        ws.send_json(
+            {
+                "type": "turn",
+                "filename": "clip.m4a",
+                "audio_base64": audio_b64,
+                "include_audio": True,
+                "session_id": "ws1",
+                "language_mode": "auto",
+            }
+        )
+        assert ws.receive_json() == {"type": "status", "stage": "transcribing"}
+        assert ws.receive_json() == {
+            "type": "transcript",
+            "transcript": "what time is it",
+            "language": "en",
+        }
+        assert ws.receive_json() == {"type": "status", "stage": "thinking"}
+        reply_msg = ws.receive_json()
+        assert reply_msg["type"] == "reply"
+        assert reply_msg["command"] == "time"
+        assert reply_msg["reply"] == "It is 10:00 AM"
+
+        audio_msg = ws.receive_json()
+        assert audio_msg["type"] == "audio"
+        assert base64.b64decode(audio_msg["audio_base64"]) == b"RIFFfakewav"
+

@@ -95,3 +95,11 @@ export interface CreationItem {
   content: string;
   created_at: string;
 }
+
+export interface LogEntry {
+  id?: string;
+  time: string;
+  level: string;
+  event: string;
+  detail: string;
+}
