@@ -192,8 +192,9 @@ export default function App() {
       setConnected(true);
       setErrorMsg(null);
       return true;
-    } catch {
+    } catch (err) {
       setConnected(false);
+      setErrorMsg(err instanceof Error ? err.message : "Could not reach server /health");
       return false;
     }
   }

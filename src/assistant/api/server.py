@@ -18,6 +18,7 @@ import soundfile as sf
 import structlog
 import uvicorn
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
@@ -571,6 +572,12 @@ def create_app(
         title="Voice Assistant Mobile API",
         version="0.2.0",
         lifespan=_build_lifespan(container, preload=preload),
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
 
     @app.get("/health")

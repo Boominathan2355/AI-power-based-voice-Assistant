@@ -10,25 +10,44 @@ export const DEFAULT_SETTINGS: ServerSettings = {
   apiKey: (process.env.EXPO_PUBLIC_API_KEY || "").trim(),
 };
 
+interface StoredSettings extends ServerSettings {
+  envServerUrl?: string;
+}
+
+function isPlaceholderUrl(url: string): boolean {
+  const trimmed = url.trim();
+  return !trimmed || trimmed.includes("YOUR_INTABOX_IP") || trimmed === DEFAULT_SERVER_PLACEHOLDER;
+}
+
 export async function loadSettings(): Promise<ServerSettings> {
   try {
     const raw = await AsyncStorage.getItem(STORAGE_KEY);
     if (!raw) {
       return DEFAULT_SETTINGS;
     }
-    const parsed = JSON.parse(raw) as Partial<ServerSettings>;
-    return {
-      serverUrl:
-        typeof parsed.serverUrl === "string" && parsed.serverUrl.trim()
-          ? parsed.serverUrl
-          : DEFAULT_SETTINGS.serverUrl,
-      apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",
-    };
+    const parsed = JSON.parse(raw) as Partial<StoredSettings>;
+    const envChanged =
+      !isPlaceholderUrl(DEFAULT_SETTINGS.serverUrl) &&
+      parsed.envServerUrl !== DEFAULT_SETTINGS.serverUrl;
+
+    const storedUrl = typeof parsed.serverUrl === "string" ? parsed.serverUrl.trim() : "";
+    const serverUrl =
+      envChanged || isPlaceholderUrl(storedUrl) ? DEFAULT_SETTINGS.serverUrl : storedUrl;
+
+    const envKey = DEFAULT_SETTINGS.apiKey;
+    const storedKey = typeof parsed.apiKey === "string" ? parsed.apiKey : "";
+    const apiKey = envChanged && envKey ? envKey : storedKey || envKey;
+
+    return { serverUrl, apiKey };
   } catch {
     return DEFAULT_SETTINGS;
   }
 }
 
 export async function saveSettings(settings: ServerSettings): Promise<void> {
-  await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  const payload: StoredSettings = {
+    ...settings,
+    envServerUrl: DEFAULT_SETTINGS.serverUrl,
+  };
+  await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
 }
