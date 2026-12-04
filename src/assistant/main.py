@@ -17,6 +17,7 @@ import structlog
 from assistant.asr.whisper_asr import get_asr
 from assistant.audio.player import SpeakerPlayer
 from assistant.audio.recorder import AudioRecorder
+from assistant.brain.llm_brain import get_brain
 from assistant.config import Settings
 from assistant.core.engine import Engine
 from assistant.logging_setup import configure_logging
@@ -190,6 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         matcher=matcher,
         wake_detector=wake_detector,
         player=player,
+        brain=get_brain(settings),
     )
 
     engine.speak("Assistant ready")

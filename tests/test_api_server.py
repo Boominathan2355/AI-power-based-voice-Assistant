@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from assistant.api.server import create_app
+from assistant.brain.llm_brain import BrainProtocol
 from assistant.config import Settings
 from assistant.nlu.matcher import Command, CommandMatcher
 
@@ -48,6 +49,7 @@ def _make_client(
     api_key: str | None = None,
     max_audio_bytes: int = 1024 * 1024,
     asr_text: str = "what time is it",
+    brain: BrainProtocol | None = None,
 ) -> TestClient:
     settings = Settings(
         _env_file=None,
@@ -59,6 +61,7 @@ def _make_client(
         asr=_FakeASR(text=asr_text),
         tts=_FakeTTS(),
         matcher=_build_matcher(),
+        brain=brain,
     )
     return TestClient(app)
 
@@ -152,3 +155,46 @@ def test_upload_validation() -> None:
         files={"file": ("big.wav", b"x" * 1025, "audio/wav")},
     )
     assert res_large.status_code == 413
+
+
+class _FakeBrain:
+    def __init__(self, reply: str = "Paris is the capital of France.", fail: bool = False) -> None:
+        self._reply = reply
+        self._fail = fail
+
+    def generate(self, user_text: str) -> str:
+        if self._fail:
+            raise RuntimeError("LLM offline")
+        return self._reply
+
+
+def test_turn_hybrid_brain_fallback() -> None:
+    """Rules win when matched; unmatched queries fall back to AI brain."""
+    # 1. Rule matches -> brain is not used
+    client_rule = _make_client(asr_text="what time is it", brain=_FakeBrain())
+    res_rule = client_rule.post(
+        "/api/v1/turn?include_audio=false",
+        files={"file": ("turn.wav", b"fake-audio-bytes", "audio/wav")},
+    )
+    assert res_rule.status_code == 200
+    assert res_rule.json()["command"] == "time"
+
+    # 2. Unmatched -> AI brain answers
+    client_ai = _make_client(asr_text="what is the capital of france", brain=_FakeBrain())
+    res_ai = client_ai.post(
+        "/api/v1/turn?include_audio=false",
+        files={"file": ("turn.wav", b"fake-audio-bytes", "audio/wav")},
+    )
+    assert res_ai.status_code == 200
+    assert res_ai.json()["command"] == "ai_brain"
+    assert res_ai.json()["reply"] == "Paris is the capital of France."
+
+    # 3. Brain failure -> graceful unmatched fallback
+    client_fail = _make_client(asr_text="hello", brain=_FakeBrain(fail=True))
+    res_fail = client_fail.post(
+        "/api/v1/turn?include_audio=false",
+        files={"file": ("turn.wav", b"fake-audio-bytes", "audio/wav")},
+    )
+    assert res_fail.status_code == 200
+    assert res_fail.json()["command"] == "unmatched"
+

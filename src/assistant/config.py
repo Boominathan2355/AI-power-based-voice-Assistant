@@ -53,6 +53,16 @@ class Settings(BaseSettings):
     api_port: int = Field(default=8000, ge=1, le=65535)
     api_key: str | None = None
     api_max_audio_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+    llm_provider: Literal["none", "ollama", "gemini", "openai"] = "none"
+    llm_model: str = "qwen2.5:1.5b"
+    llm_api_key: str | None = None
+    llm_base_url: str = "http://127.0.0.1:11434"
+    llm_system_prompt: str = (
+        "You are a helpful, concise voice assistant. "
+        "Reply in 1 to 2 short spoken sentences without markdown or bullet points."
+    )
+    llm_timeout_s: float = Field(default=15.0, ge=1.0, le=120.0)
+    llm_max_tokens: int = Field(default=120, ge=16, le=2048)
     tesseract_cmd: str | None = None
     cpu_threads: int = Field(default=0, ge=0)
 
@@ -67,7 +77,7 @@ class Settings(BaseSettings):
             return items or ("assistant",)
         raise ValueError("wake_words must be a comma-separated string or sequence of strings")
 
-    @field_validator("tesseract_cmd", "api_key", mode="before")
+    @field_validator("tesseract_cmd", "api_key", "llm_api_key", mode="before")
     @classmethod
     def _empty_to_none(cls, value: object) -> str | None:
         if isinstance(value, str) and not value.strip():

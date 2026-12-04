@@ -18,8 +18,9 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from assistant.asr.whisper_asr import get_asr
+from assistant.brain.llm_brain import BrainProtocol, get_brain
 from assistant.config import Settings
-from assistant.core.engine import ASRProtocol, TTSProtocol
+from assistant.core.engine import ASRProtocol, TTSProtocol, resolve_reply
 from assistant.logging_setup import configure_logging
 from assistant.main import build_matcher
 from assistant.nlu.matcher import CommandMatcher
@@ -28,7 +29,6 @@ from assistant.tts.kokoro_tts import configure_cpu_threads, get_tts
 logger = structlog.get_logger(__name__)
 
 _SAFE_SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
-_UNMATCHED_REPLY = "Sorry, I did not catch that"
 
 
 class ASRResponse(BaseModel):
@@ -90,6 +90,7 @@ def create_app(
     asr: ASRProtocol | None = None,
     tts: TTSProtocol | None = None,
     matcher: CommandMatcher | None = None,
+    brain: BrainProtocol | None = None,
 ) -> FastAPI:
     """Create and configure the headless FastAPI mobile API application."""
     cfg = settings or Settings()
@@ -101,6 +102,7 @@ def create_app(
     asr_service = asr
     tts_service = tts
     matcher_service = matcher
+    brain_service = brain if brain is not None else get_brain(cfg)
 
     def get_asr_service() -> ASRProtocol:
         nonlocal asr_service
@@ -149,6 +151,7 @@ def create_app(
             "status": "ok",
             "asr_loaded": asr_service is not None,
             "tts_loaded": tts_service is not None,
+            "llm_provider": cfg.llm_provider,
         }
 
     @app.post(
@@ -207,11 +210,11 @@ def create_app(
                 tmp_path.write_bytes(audio_bytes)
                 transcript, language = get_asr_service().transcribe_file(tmp_path)
 
-            matched = get_matcher_service().match(transcript) if transcript.strip() else None
-            if matched is None:
-                command, reply = "unmatched", _UNMATCHED_REPLY
-            else:
-                command, reply = matched
+            command, reply = resolve_reply(
+                transcript,
+                get_matcher_service(),
+                brain=brain_service,
+            )
 
             audio_b64: str | None = None
             if include_audio:
