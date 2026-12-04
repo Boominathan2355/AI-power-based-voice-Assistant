@@ -16,6 +16,14 @@ def test_get_brain_none_provider() -> None:
     assert get_brain(settings) is None
 
 
+def test_get_brain_ollama_formats_assistant_name() -> None:
+    """get_brain injects settings.name without breaking JSON braces in instructions."""
+    settings = Settings(_env_file=None, llm_provider="ollama", name="Jarvis")
+    brain = get_brain(settings)
+    assert brain is not None
+    assert "You are Jarvis," in brain._system_prompt
+
+
 def test_cloud_provider_requires_api_key() -> None:
     """Gemini and OpenAI providers raise ValueError when api_key is missing."""
     with pytest.raises(ValueError, match="ASSISTANT_LLM_API_KEY"):

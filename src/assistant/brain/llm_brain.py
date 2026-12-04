@@ -317,7 +317,7 @@ def get_brain(settings: Settings) -> LLMBrain | None:
     """Build an LLMBrain from settings, or return None when llm_provider is 'none'."""
     if settings.llm_provider == "none":
         return None
-    instructions = DYNAMIC_ACTION_INSTRUCTIONS.format(assistant_name=settings.name)
+    instructions = DYNAMIC_ACTION_INSTRUCTIONS.replace("{assistant_name}", settings.name)
     system_prompt = (
         f"{settings.llm_system_prompt}\n\n{instructions}"
         if settings.llm_system_prompt
