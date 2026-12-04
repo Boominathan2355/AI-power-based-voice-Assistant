@@ -13,12 +13,14 @@ function getMicLabel(voiceState: VoiceState): string {
   return "Tap to Speak";
 }
 
-export function VoiceTab(props: {
-  history: ConversationEntry[];
-  voiceState: VoiceState;
-  onMicPress: () => void;
-  onReplay: (audioBase64: string) => void;
-}) {
+export function VoiceTab(
+  props: Readonly<{
+    history: ConversationEntry[];
+    voiceState: VoiceState;
+    onMicPress: () => void;
+    onReplay: (audioBase64: string) => void;
+  }>
+) {
   const isBusy = props.voiceState === "processing" || props.voiceState === "speaking";
   return (
     <>

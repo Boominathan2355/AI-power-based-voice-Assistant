@@ -244,7 +244,7 @@ def _register_voice_routes(
         return result
 
 
-def _register_organizer_routes(
+def _register_todo_reminder_routes(
     app: FastAPI,
     auth_dep: Any,
     db_service: AssistantDB,
@@ -313,6 +313,12 @@ def _register_organizer_routes(
             raise HTTPException(status_code=404, detail="Reminder not found")
         return {"deleted": reminder_id}
 
+
+def _register_contact_note_routes(
+    app: FastAPI,
+    auth_dep: Any,
+    db_service: AssistantDB,
+) -> None:
     @app.get("/api/v1/contacts", dependencies=[auth_dep])
     async def list_contacts() -> list[dict[str, Any]]:
         return db_service.list_contacts()
@@ -362,6 +368,12 @@ def _register_organizer_routes(
         deleted = db_service.clear_memory(session_id)
         return {"session_id": session_id, "cleared": deleted}
 
+
+def _register_expense_creation_routes(
+    app: FastAPI,
+    auth_dep: Any,
+    db_service: AssistantDB,
+) -> None:
     @app.get("/api/v1/expenses", dependencies=[auth_dep])
     async def list_expenses(limit: int = 50) -> list[dict[str, Any]]:
         return db_service.list_expenses(limit=limit)
@@ -443,6 +455,93 @@ def _register_music_routes(
         return FileResponse(target)
 
 
+class _AppContainer:
+    """Holds lazily initialized or injected server dependencies."""
+
+    def __init__(
+        self,
+        cfg: Settings,
+        *,
+        asr: ASRProtocol | None = None,
+        tts: TTSProtocol | None = None,
+        matcher: CommandMatcher | None = None,
+        brain: BrainProtocol | None = None,
+        db: AssistantDB | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.asr = asr
+        self.tts = tts
+        self.matcher = matcher
+        self.brain = brain if brain is not None else get_brain(cfg)
+        self.owns_db = db is None
+        self.db = db if db is not None else AssistantDB(cfg.db_path)
+        self.router: ActionRouter | None = None
+
+    def get_asr(self) -> ASRProtocol:
+        if self.asr is None:
+            self.asr = get_asr(
+                model_size=self.cfg.asr_model,
+                beam_size=self.cfg.asr_beam_size,
+                cpu_threads=self.cfg.cpu_threads,
+            )
+        return self.asr
+
+    def get_tts(self) -> TTSProtocol:
+        if self.tts is None:
+            self.tts = get_tts(
+                lang_code=self.cfg.tts_lang,
+                cpu_threads=self.cfg.cpu_threads,
+            )
+        return self.tts
+
+    def get_router(self) -> ActionRouter:
+        if self.matcher is None:
+            self.matcher = build_matcher(self.cfg)
+        if self.router is None:
+            self.router = ActionRouter(
+                self.matcher,
+                db=self.db,
+                brain=self.brain,
+                memory_turns=self.cfg.llm_memory_turns,
+                music_dir=self.cfg.music_dir,
+            )
+        return self.router
+
+
+def _make_auth_dependency(expected_key: str | None) -> Any:
+    def verify_api_key(
+        x_api_key: Annotated[str | None, Header()] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> None:
+        if not expected_key:
+            return
+        candidate = x_api_key or _extract_bearer_token(authorization)
+        if not candidate or not hmac.compare_digest(candidate, expected_key):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing API key",
+            )
+
+    return Depends(verify_api_key)
+
+
+def _build_lifespan(container: _AppContainer, *, preload: bool) -> Any:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if preload:
+            await asyncio.to_thread(container.get_asr)
+            await asyncio.to_thread(container.get_tts)
+            container.get_router()
+            logger.info("api_models_preloaded")
+        try:
+            yield
+        finally:
+            if container.owns_db:
+                container.db.close()
+
+    return lifespan
+
+
 def create_app(
     settings: Settings | None = None,
     asr: ASRProtocol | None = None,
@@ -460,95 +559,42 @@ def create_app(
     if not cfg.api_key:
         logger.warning("api_key_not_configured", msg="API endpoints are unauthenticated")
 
-    asr_service = asr
-    tts_service = tts
-    matcher_service = matcher
-    brain_service = brain if brain is not None else get_brain(cfg)
-    owns_db = db is None
-    db_service = db if db is not None else AssistantDB(cfg.db_path)
-    router_service: ActionRouter | None = None
-
-    def get_asr_service() -> ASRProtocol:
-        nonlocal asr_service
-        if asr_service is None:
-            asr_service = get_asr(
-                model_size=cfg.asr_model,
-                beam_size=cfg.asr_beam_size,
-                cpu_threads=cfg.cpu_threads,
-            )
-        return asr_service
-
-    def get_tts_service() -> TTSProtocol:
-        nonlocal tts_service
-        if tts_service is None:
-            tts_service = get_tts(
-                lang_code=cfg.tts_lang,
-                cpu_threads=cfg.cpu_threads,
-            )
-        return tts_service
-
-    def get_router_service() -> ActionRouter:
-        nonlocal matcher_service, router_service
-        if matcher_service is None:
-            matcher_service = build_matcher(cfg)
-        if router_service is None:
-            router_service = ActionRouter(
-                matcher_service,
-                db=db_service,
-                brain=brain_service,
-                memory_turns=cfg.llm_memory_turns,
-                music_dir=cfg.music_dir,
-            )
-        return router_service
-
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if preload:
-            await asyncio.to_thread(get_asr_service)
-            await asyncio.to_thread(get_tts_service)
-            get_router_service()
-            logger.info("api_models_preloaded")
-        try:
-            yield
-        finally:
-            if owns_db:
-                db_service.close()
-
-    def verify_api_key(
-        x_api_key: Annotated[str | None, Header()] = None,
-        authorization: Annotated[str | None, Header()] = None,
-    ) -> None:
-        if not cfg.api_key:
-            return
-        candidate = x_api_key or _extract_bearer_token(authorization)
-        if not candidate or not hmac.compare_digest(candidate, cfg.api_key):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing API key",
-            )
-
-    app = FastAPI(title="Voice Assistant Mobile API", version="0.2.0", lifespan=lifespan)
+    container = _AppContainer(
+        cfg,
+        asr=asr,
+        tts=tts,
+        matcher=matcher,
+        brain=brain,
+        db=db,
+    )
+    app = FastAPI(
+        title="Voice Assistant Mobile API",
+        version="0.2.0",
+        lifespan=_build_lifespan(container, preload=preload),
+    )
 
     @app.get("/health")
     async def health() -> dict[str, object]:
         """Return server health status for monitoring and reverse proxies."""
         return {
             "status": "ok",
-            "asr_loaded": asr_service is not None,
-            "tts_loaded": tts_service is not None,
+            "asr_loaded": container.asr is not None,
+            "tts_loaded": container.tts is not None,
             "llm_provider": cfg.llm_provider,
         }
 
-    auth_dep = Depends(verify_api_key)
+    auth_dep = _make_auth_dependency(cfg.api_key)
     _register_voice_routes(
         app,
         cfg,
         auth_dep,
-        get_asr_service,
-        get_tts_service,
-        get_router_service,
+        container.get_asr,
+        container.get_tts,
+        container.get_router,
     )
-    _register_organizer_routes(app, auth_dep, db_service)
+    _register_todo_reminder_routes(app, auth_dep, container.db)
+    _register_contact_note_routes(app, auth_dep, container.db)
+    _register_expense_creation_routes(app, auth_dep, container.db)
     _register_music_routes(app, cfg, auth_dep)
     return app
 

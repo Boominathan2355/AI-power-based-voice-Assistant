@@ -39,7 +39,12 @@ import {
   startRecording,
   stopRecording,
 } from "./src/services/audioService";
-import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "./src/storage/settingsStorage";
+import {
+  DEFAULT_SERVER_PLACEHOLDER,
+  DEFAULT_SETTINGS,
+  loadSettings,
+  saveSettings,
+} from "./src/storage/settingsStorage";
 import { styles } from "./src/styles";
 import type {
   ContactItem,
@@ -68,7 +73,22 @@ function getStatusPillStyle(connected: boolean | null) {
   return styles.statusUnknown;
 }
 
-function TimerBanner(props: { label: string; remaining: number; onCancel: () => void }) {
+function isConfiguredServerUrl(url: string): boolean {
+  const trimmed = url.trim();
+  return Boolean(trimmed) && trimmed !== DEFAULT_SERVER_PLACEHOLDER;
+}
+
+function resolveActionsList(result: {
+  action: ConversationEntry["action"];
+  actions?: ConversationEntry["action"][];
+}): NonNullable<ConversationEntry["action"]>[] {
+  if (result.actions && result.actions.length > 0) {
+    return result.actions.filter((item): item is NonNullable<typeof item> => item !== null);
+  }
+  return result.action ? [result.action] : [];
+}
+
+function TimerBanner(props: Readonly<{ label: string; remaining: number; onCancel: () => void }>) {
   const mins = Math.floor(props.remaining / 60);
   const secs = String(props.remaining % 60).padStart(2, "0");
   return (
@@ -118,7 +138,7 @@ export default function App() {
       setSettings(saved);
       setDraftUrl(saved.serverUrl);
       setDraftKey(saved.apiKey);
-      if (!saved.serverUrl.includes("YOUR_INTABOX_IP")) {
+      if (isConfiguredServerUrl(saved.serverUrl)) {
         const ok = await refreshHealth(saved.serverUrl);
         if (ok) {
           await refreshOrganizerData(saved.serverUrl, saved.apiKey);
@@ -128,7 +148,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (settings.serverUrl.includes("YOUR_INTABOX_IP")) {
+    if (!isConfiguredServerUrl(settings.serverUrl)) {
       return;
     }
     const runDueCheck = () => {
@@ -251,12 +271,7 @@ export default function App() {
         await playBase64Wav(result.audio_base64);
       }
 
-      const actionsList =
-        result.actions && result.actions.length > 0
-          ? result.actions
-          : result.action
-            ? [result.action]
-            : [];
+      const actionsList = resolveActionsList(result);
       if (actionsList.length > 0) {
         await executeDeviceActions(actionsList, {
           serverUrl: settings.serverUrl,
@@ -274,7 +289,7 @@ export default function App() {
 
   async function handleMicPress(): Promise<void> {
     if (voiceState === "processing" || voiceState === "speaking") return;
-    if (settings.serverUrl.includes("YOUR_INTABOX_IP")) {
+    if (!isConfiguredServerUrl(settings.serverUrl)) {
       setSettingsOpen(true);
       return;
     }

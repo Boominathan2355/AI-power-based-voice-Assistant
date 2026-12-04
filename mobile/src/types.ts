@@ -77,7 +77,7 @@ export interface ExpenseItem {
 
 export interface CreationItem {
   id: number;
-  kind: "story" | "song" | "idea" | string;
+  kind: string;
   title: string;
   content: string;
   created_at: string;

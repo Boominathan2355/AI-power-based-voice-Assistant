@@ -4,10 +4,12 @@ import { FlatList, Pressable, Text, TextInput, View } from "react-native";
 import { styles } from "../styles";
 import type { ContactItem, CreationItem, ExpenseItem, ReminderItem, TodoItem } from "../types";
 
-function DeleteRowCard(props: {
-  children: React.ReactNode;
-  onDelete: () => void;
-}) {
+function DeleteRowCard(
+  props: Readonly<{
+    children: React.ReactNode;
+    onDelete: () => void;
+  }>
+) {
   return (
     <View style={styles.rowCard}>
       {props.children}
@@ -18,14 +20,16 @@ function DeleteRowCard(props: {
   );
 }
 
-export function TodosTab(props: {
-  todos: TodoItem[];
-  newTodo: string;
-  onChangeNewTodo: (val: string) => void;
-  onAdd: () => void;
-  onToggle: (item: TodoItem) => void;
-  onDelete: (id: number) => void;
-}) {
+export function TodosTab(
+  props: Readonly<{
+    todos: TodoItem[];
+    newTodo: string;
+    onChangeNewTodo: (val: string) => void;
+    onAdd: () => void;
+    onToggle: (item: TodoItem) => void;
+    onDelete: (id: number) => void;
+  }>
+) {
   return (
     <View style={styles.tabBody}>
       <View style={styles.inlineRow}>
@@ -59,11 +63,13 @@ export function TodosTab(props: {
   );
 }
 
-export function RemindersTab(props: {
-  reminders: ReminderItem[];
-  onToggle: (item: ReminderItem) => void;
-  onDelete: (id: number) => void;
-}) {
+export function RemindersTab(
+  props: Readonly<{
+    reminders: ReminderItem[];
+    onToggle: (item: ReminderItem) => void;
+    onDelete: (id: number) => void;
+  }>
+) {
   return (
     <FlatList
       data={props.reminders}
@@ -87,15 +93,17 @@ export function RemindersTab(props: {
   );
 }
 
-export function ExpensesTab(props: {
-  expenses: ExpenseItem[];
-  amount: string;
-  description: string;
-  onChangeAmount: (val: string) => void;
-  onChangeDescription: (val: string) => void;
-  onAdd: () => void;
-  onDelete: (id: number) => void;
-}) {
+export function ExpensesTab(
+  props: Readonly<{
+    expenses: ExpenseItem[];
+    amount: string;
+    description: string;
+    onChangeAmount: (val: string) => void;
+    onChangeDescription: (val: string) => void;
+    onAdd: () => void;
+    onDelete: (id: number) => void;
+  }>
+) {
   return (
     <View style={styles.tabBody}>
       <View style={styles.inlineRow}>
@@ -140,12 +148,14 @@ export function ExpensesTab(props: {
   );
 }
 
-export function StudioTab(props: {
-  creations: CreationItem[];
-  filter: "all" | "story" | "song" | "idea";
-  onChangeFilter: (next: "all" | "story" | "song" | "idea") => void;
-  onDelete: (id: number) => void;
-}) {
+export function StudioTab(
+  props: Readonly<{
+    creations: CreationItem[];
+    filter: "all" | "story" | "song" | "idea";
+    onChangeFilter: (next: "all" | "story" | "song" | "idea") => void;
+    onDelete: (id: number) => void;
+  }>
+) {
   const visible =
     props.filter === "all"
       ? props.creations
@@ -191,15 +201,17 @@ export function StudioTab(props: {
   );
 }
 
-export function ContactsTab(props: {
-  contacts: ContactItem[];
-  contactName: string;
-  contactPhone: string;
-  onChangeName: (val: string) => void;
-  onChangePhone: (val: string) => void;
-  onSave: () => void;
-  onDelete: (id: number) => void;
-}) {
+export function ContactsTab(
+  props: Readonly<{
+    contacts: ContactItem[];
+    contactName: string;
+    contactPhone: string;
+    onChangeName: (val: string) => void;
+    onChangePhone: (val: string) => void;
+    onSave: () => void;
+    onDelete: (id: number) => void;
+  }>
+) {
   return (
     <View style={styles.tabBody}>
       <View style={styles.inlineRow}>

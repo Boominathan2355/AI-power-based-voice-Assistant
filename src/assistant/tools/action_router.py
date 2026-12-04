@@ -58,50 +58,36 @@ _PLAY_MUSIC_RE = re.compile(
     r"^(?:please\s+)?play\s+(.{1,120})$",
     re.IGNORECASE,
 )
-_REMIND_AT_RE = re.compile(
-    r"^remind\s+me\s+(?:(tomorrow)\s+)?at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s+to\s+(.{1,120})$",
+_REMIND_AT_HEAD_RE = re.compile(
+    r"^remind me (?:(tomorrow) )?at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?$",
     re.IGNORECASE,
 )
-_TIMER_RE = re.compile(
-    r"^(?:set\s+(?:a\s+)?)?(\d{1,4})\s*(second|seconds|sec|minute|minutes|min|hour|hours|hr|hrs)\s+timer(?:\s+for\s+(.{1,60}))?$",
-    re.IGNORECASE,
-)
-_TIMER_FOR_RE = re.compile(
-    r"^(?:set\s+(?:a\s+)?)?timer\s+for\s+(\d{1,4})\s*(second|seconds|sec|minute|minutes|min|hour|hours|hr|hrs)(?:\s+for\s+(.{1,60}))?$",
-    re.IGNORECASE,
-)
+_TIMER_HEAD_RE = re.compile(r"^(?:set (?:a )?)?(\d{1,4})\s*([a-z]+) timer$", re.IGNORECASE)
+_TIMER_FOR_HEAD_RE = re.compile(r"^(?:set (?:a )?)?timer for (\d{1,4})\s*([a-z]+)$", re.IGNORECASE)
 _EXPENSE_RE = re.compile(
-    r"^(?:i\s+)?(?:spent|paid)\s+(?:rs\.?|₹|\$)?\s*(\d+(?:\.\d{1,2})?)\s+(?:on|for)\s+(.{1,120})$",
+    r"^(?:spent|paid)\s+(\d+(?:\.\d{1,2})?)\s+(?:on|for)\s+(.{1,120})$",
     re.IGNORECASE,
 )
 _EXPENSE_SUM_RE = re.compile(
-    r"\b(?:how\s+much\s+did\s+i\s+spend|total\s+expenses?|spending)\b(?:\s+(today|this\s+week|week))?",
+    r"\b(?:how much did i spend|total expenses?|spending)\b",
     re.IGNORECASE,
 )
 _BRIEFING_RE = re.compile(
-    r"\b(?:morning\s+briefing|daily\s+briefing|start\s+my\s+day|daily\s+summary)\b",
+    r"\b(?:morning briefing|daily briefing|start my day|daily summary)\b",
     re.IGNORECASE,
 )
 _NAVIGATE_RE = re.compile(
-    r"^(?:navigate\s+to|directions\s+to|take\s+me\s+to)\s+(.{1,120})$",
+    r"^(?:navigate to|directions to|take me to)\s+(.{1,120})$",
     re.IGNORECASE,
 )
-_STORY_RE = re.compile(
-    r"^(?:write|tell)(?:\s+me)?\s+(?:a\s+)?(?:short\s+)?story(?:\s+about)?\s*(.{0,120})$",
-    re.IGNORECASE,
-)
-_SONG_WRITE_RE = re.compile(
-    r"^(?:write|compose|sing)(?:\s+me)?\s+(?:a\s+)?(?:short\s+)?(?:song|lyrics)(?:\s+about)?\s*(.{0,120})$",
-    re.IGNORECASE,
-)
-_IDEA_RE = re.compile(
-    r"^(?:create|generate|brainstorm|save)\s+(?:an?\s+|my\s+)?idea(?:\s+(?:for|about))?\s*(.{0,120})$",
-    re.IGNORECASE,
-)
+_STORY_HEAD_RE = re.compile(r"^(?:write|tell)(?: me)? (?:a )?(?:short )?story\b", re.IGNORECASE)
+_SONG_HEAD_RE = re.compile(r"^(?:write|compose|sing)(?: me)? (?:a )?(?:short )?(?:song|lyrics)\b", re.IGNORECASE)
+_IDEA_HEAD_RE = re.compile(r"^(?:create|generate|brainstorm|save) (?:an? |my )?idea\b", re.IGNORECASE)
 _LIST_CREATIONS_RE = re.compile(
     r"\b(?:read|list|show)\s+(?:my\s+)?(?:saved\s+)?(story|stories|song|songs|lyrics|idea|ideas)\b",
     re.IGNORECASE,
 )
+_VALID_TIMER_UNITS = frozenset({"second", "seconds", "sec", "minute", "minutes", "min", "hour", "hours", "hr", "hrs"})
 _MUSIC_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
 
 _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -252,39 +238,111 @@ class ActionRouter:
         self._db.append_memory(session_id, "assistant", reply)
 
     def _try_fast_action(self, text: str) -> TurnResolution | None:
+        matchers = (
+            self._match_briefing_or_expense,
+            self._match_timer,
+            self._match_reminder,
+            self._match_studio_or_media,
+            self._match_core_patterns,
+        )
+        for matcher in matchers:
+            result = matcher(text)
+            if result is not None:
+                return result
+        return None
+
+    @staticmethod
+    def _normalize_expense_text(text: str) -> str:
+        clean = text[2:].lstrip() if text.lower().startswith("i ") else text
+        for verb in ("spent ", "paid "):
+            if not clean.lower().startswith(verb):
+                continue
+            rest = clean[len(verb):].lstrip()
+            for curr in ("rs.", "rs", "₹", "$"):
+                if rest.lower().startswith(curr):
+                    rest = rest[len(curr):].lstrip()
+                    break
+            return f"{verb}{rest}"
+        return clean
+
+    def _match_briefing_or_expense(self, text: str) -> TurnResolution | None:
         if _BRIEFING_RE.search(text):
             return self._do_briefing()
-        if match := _EXPENSE_SUM_RE.search(text):
-            period = "week" if match.group(1) and "week" in match.group(1).lower() else "today"
+        if _EXPENSE_SUM_RE.search(text):
+            period = "week" if "week" in text.lower() else "today"
             return self._do_expense_summary(period)
-        if match := _LIST_CREATIONS_RE.search(text):
-            return self._do_list_creations(match.group(1))
+        if match := _EXPENSE_RE.match(self._normalize_expense_text(text)):
+            return self._do_add_expense(float(match.group(1)), match.group(2))
+        return None
 
-        pattern_handlers = (
-            (_CALL_RE, lambda m: self._do_call(m.group(1))),
-            (_ADD_TODO_RE, lambda m: self._do_add_todo(m.group(1) or m.group(2) or "")),
-            (_COMPLETE_TODO_RE, lambda m: self._do_complete_todo(m.group(1))),
-            (_REMIND_IN_RE, lambda m: self._do_add_reminder(m.group(3), delay_minutes=self._to_minutes(int(m.group(1)), m.group(2)))),
-            (_REMIND_TO_IN_RE, lambda m: self._do_add_reminder(m.group(1), delay_minutes=self._to_minutes(int(m.group(2)), m.group(3)))),
-            (_REMIND_AT_RE, lambda m: self._do_add_reminder_at(m.group(5), int(m.group(2)), int(m.group(3) or 0), m.group(4), tomorrow=bool(m.group(1)))),
-            (_TIMER_RE, lambda m: self._do_set_timer(int(m.group(1)), m.group(2), m.group(3) or "")),
-            (_TIMER_FOR_RE, lambda m: self._do_set_timer(int(m.group(1)), m.group(2), m.group(3) or "")),
-            (_EXPENSE_RE, lambda m: self._do_add_expense(float(m.group(1)), m.group(2))),
-            (_ADD_NOTE_RE, lambda m: self._do_add_note(m.group(1))),
-            (_STORY_RE, lambda m: self._do_create_studio_item("story", m.group(1))),
-            (_SONG_WRITE_RE, lambda m: self._do_create_studio_item("song", m.group(1))),
-            (_IDEA_RE, lambda m: self._do_create_studio_item("idea", m.group(1))),
-            (_PLAY_MUSIC_RE, lambda m: self._do_play_music_phrase(m.group(1))),
-            (_NAVIGATE_RE, lambda m: self._do_navigate(m.group(1))),
-        )
-        for regex, handler in pattern_handlers:
-            if match := regex.match(text):
-                return handler(match)
+    def _match_timer(self, text: str) -> TurnResolution | None:
+        if " for " in text.lower():
+            head, _, label = text.rsplit(" for ", 1)
+            match = _TIMER_HEAD_RE.match(head) or _TIMER_FOR_HEAD_RE.match(head)
+            if match and match.group(2).lower() in _VALID_TIMER_UNITS:
+                return self._do_set_timer(int(match.group(1)), match.group(2), label)
+        match = _TIMER_HEAD_RE.match(text) or _TIMER_FOR_HEAD_RE.match(text)
+        if match and match.group(2).lower() in _VALID_TIMER_UNITS:
+            return self._do_set_timer(int(match.group(1)), match.group(2), "")
+        return None
 
-        if _LIST_TODOS_RE.search(text):
-            return self._do_list_todos()
+    def _match_reminder(self, text: str) -> TurnResolution | None:
+        if " to " in text:
+            rem_head, _, rem_title = text.split(" to ", 1)
+            if m := _REMIND_AT_HEAD_RE.match(rem_head):
+                return self._do_add_reminder_at(
+                    rem_title,
+                    int(m.group(2)),
+                    int(m.group(3) or 0),
+                    m.group(4),
+                    tomorrow=bool(m.group(1)),
+                )
+        if m := _REMIND_IN_RE.match(text):
+            return self._do_add_reminder(
+                m.group(3),
+                delay_minutes=self._to_minutes(int(m.group(1)), m.group(2)),
+            )
+        if m := _REMIND_TO_IN_RE.match(text):
+            return self._do_add_reminder(
+                m.group(1),
+                delay_minutes=self._to_minutes(int(m.group(2)), m.group(3)),
+            )
         if _LIST_REMINDERS_RE.search(text):
             return self._do_list_reminders()
+        return None
+
+    def _match_studio_or_media(self, text: str) -> TurnResolution | None:
+        if match := _LIST_CREATIONS_RE.search(text):
+            return self._do_list_creations(match.group(1))
+        for regex, kind in (
+            (_STORY_HEAD_RE, "story"),
+            (_SONG_HEAD_RE, "song"),
+            (_IDEA_HEAD_RE, "idea"),
+        ):
+            if match := regex.match(text):
+                topic = text[match.end():].strip()
+                for prefix in ("about ", "for "):
+                    if topic.lower().startswith(prefix):
+                        topic = topic[len(prefix):].strip()
+                        break
+                return self._do_create_studio_item(kind, topic)
+        if match := _PLAY_MUSIC_RE.match(text):
+            return self._do_play_music_phrase(match.group(1))
+        if match := _NAVIGATE_RE.match(text):
+            return self._do_navigate(match.group(1))
+        return None
+
+    def _match_core_patterns(self, text: str) -> TurnResolution | None:
+        if match := _CALL_RE.match(text):
+            return self._do_call(match.group(1))
+        if match := _ADD_TODO_RE.match(text):
+            return self._do_add_todo(match.group(1) or match.group(2) or "")
+        if _LIST_TODOS_RE.search(text):
+            return self._do_list_todos()
+        if match := _COMPLETE_TODO_RE.match(text):
+            return self._do_complete_todo(match.group(1))
+        if match := _ADD_NOTE_RE.match(text):
+            return self._do_add_note(match.group(1))
         if _LIST_NOTES_RE.search(text):
             return self._do_list_notes()
         return None
@@ -584,9 +642,17 @@ class ActionRouter:
             action=res.action,
         )
 
-    def _do_set_timer(self, amount: int, unit: str, label: str) -> TurnResolution:
+    @staticmethod
+    def _unit_seconds_multiplier(unit: str) -> int:
         unit_l = unit.lower()
-        multiplier = 3600 if unit_l.startswith("h") else 60 if unit_l.startswith("m") else 1
+        if unit_l.startswith("h"):
+            return 3600
+        if unit_l.startswith("m"):
+            return 60
+        return 1
+
+    def _do_set_timer(self, amount: int, unit: str, label: str) -> TurnResolution:
+        multiplier = self._unit_seconds_multiplier(unit)
         seconds = max(1, amount * multiplier)
         clean_label = label.strip() or "Timer"
         return TurnResolution(
@@ -714,9 +780,17 @@ class ActionRouter:
             action={"type": "creation_saved", "creation": saved} if saved else None,
         )
 
-    def _do_list_creations(self, raw_kind: str) -> TurnResolution:
+    @staticmethod
+    def _normalize_creation_kind(raw_kind: str) -> str:
         lower = raw_kind.lower()
-        kind = "story" if "stor" in lower else "song" if ("song" in lower or "lyric" in lower) else "idea"
+        if "stor" in lower:
+            return "story"
+        if "song" in lower or "lyric" in lower:
+            return "song"
+        return "idea"
+
+    def _do_list_creations(self, raw_kind: str) -> TurnResolution:
+        kind = self._normalize_creation_kind(raw_kind)
         plural = {"story": "stories", "song": "songs", "idea": "ideas"}[kind]
         if self._db is None:
             return TurnResolution(command=f"list_{plural}", reply=f"No saved {plural} yet.")

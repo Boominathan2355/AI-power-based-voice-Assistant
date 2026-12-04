@@ -3,16 +3,18 @@ import { Modal, Pressable, Text, TextInput, View } from "react-native";
 
 import { styles } from "../styles";
 
-export function SettingsModal(props: {
-  visible: boolean;
-  draftUrl: string;
-  draftKey: string;
-  onChangeUrl: (val: string) => void;
-  onChangeKey: (val: string) => void;
-  onClearMemory: () => void;
-  onCancel: () => void;
-  onSave: () => void;
-}) {
+export function SettingsModal(
+  props: Readonly<{
+    visible: boolean;
+    draftUrl: string;
+    draftKey: string;
+    onChangeUrl: (val: string) => void;
+    onChangeKey: (val: string) => void;
+    onClearMemory: () => void;
+    onCancel: () => void;
+    onSave: () => void;
+  }>
+) {
   return (
     <Modal visible={props.visible} animationType="slide" transparent>
       <View style={styles.modalBackdrop}>

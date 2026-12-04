@@ -3,9 +3,11 @@ import type { ServerSettings } from "../types";
 
 const STORAGE_KEY = "voice_assistant_server_settings_v1";
 
+export const DEFAULT_SERVER_PLACEHOLDER = "https://voice.example.com";
+
 export const DEFAULT_SETTINGS: ServerSettings = {
-  serverUrl: "http://YOUR_INTABOX_IP:8000",
-  apiKey: "",
+  serverUrl: (process.env.EXPO_PUBLIC_SERVER_URL || "").trim() || DEFAULT_SERVER_PLACEHOLDER,
+  apiKey: (process.env.EXPO_PUBLIC_API_KEY || "").trim(),
 };
 
 export async function loadSettings(): Promise<ServerSettings> {

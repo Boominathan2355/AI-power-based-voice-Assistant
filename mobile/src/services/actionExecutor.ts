@@ -2,34 +2,44 @@ import { Audio } from "expo-av";
 import { Alert, Linking } from "react-native";
 import type { AssistantAction } from "../types";
 
+export interface ActionExecutionOptions {
+  serverUrl?: string;
+  apiKey?: string;
+  onSetTimer?: (seconds: number, label: string) => void;
+}
+
 let activeMusicSound: Audio.Sound | null = null;
 
 async function stopActiveMusic(): Promise<void> {
-  if (activeMusicSound) {
-    try {
-      await activeMusicSound.stopAsync();
-      await activeMusicSound.unloadAsync();
-    } catch {
-      // Ignore cleanup errors
-    }
-    activeMusicSound = null;
+  if (!activeMusicSound) return;
+  try {
+    await activeMusicSound.stopAsync();
+    await activeMusicSound.unloadAsync();
+  } catch {
+    // Ignore cleanup errors
   }
+  activeMusicSound = null;
+}
+
+function stripTrailingSlashes(url: string): string {
+  let base = url.trim();
+  while (base.endsWith("/")) {
+    base = base.slice(0, -1);
+  }
+  return base;
 }
 
 async function playMusicAction(
   action: AssistantAction,
-  serverUrl: string,
-  apiKey: string
+  options?: ActionExecutionOptions
 ): Promise<void> {
   if (action.provider === "server" && action.stream_path) {
     await stopActiveMusic();
-    let base = serverUrl.trim();
-    while (base.endsWith("/")) {
-      base = base.slice(0, -1);
-    }
+    const base = stripTrailingSlashes(options?.serverUrl || "");
     const headers: Record<string, string> = {};
-    if (apiKey.trim()) {
-      headers["X-API-Key"] = apiKey.trim();
+    const apiKey = (options?.apiKey || "").trim();
+    if (apiKey) {
+      headers["X-API-Key"] = apiKey;
     }
     const { sound } = await Audio.Sound.createAsync(
       { uri: `${base}${action.stream_path}`, headers },
@@ -51,47 +61,58 @@ async function playMusicAction(
   await Linking.openURL(`https://music.youtube.com/search?q=${encoded}`);
 }
 
+async function handleCallAction(action: AssistantAction): Promise<void> {
+  if (!action.phone) return;
+  const url = `tel:${action.phone}`;
+  if (await Linking.canOpenURL(url)) {
+    await Linking.openURL(url);
+  } else {
+    Alert.alert("Call", `Dial ${action.phone}`);
+  }
+}
+
+async function handleWhatsAppAction(action: AssistantAction): Promise<void> {
+  if (!action.phone) return;
+  const cleanPhone = action.phone.replaceAll(/[^\d]/g, "");
+  const text = encodeURIComponent(action.text || "");
+  await Linking.openURL(`https://wa.me/${cleanPhone}?text=${text}`);
+}
+
+async function handleSmsAction(action: AssistantAction): Promise<void> {
+  if (!action.phone) return;
+  const body = encodeURIComponent(action.text || "");
+  await Linking.openURL(`sms:${action.phone}?body=${body}`);
+}
+
+async function handleNavigateAction(action: AssistantAction): Promise<void> {
+  if (!action.destination) return;
+  const query = encodeURIComponent(action.destination);
+  await Linking.openURL(`https://www.google.com/maps/search/?api=1&query=${query}`);
+}
+
+function handleReminderAlert(action: AssistantAction): void {
+  if (!action.title) return;
+  const dueLabel = action.due_at ? new Date(action.due_at).toLocaleTimeString() : "soon";
+  Alert.alert("Reminder Saved", `${action.title} (${dueLabel})`);
+}
+
 export async function executeDeviceAction(
   action: AssistantAction | null,
-  options?: {
-    serverUrl?: string;
-    apiKey?: string;
-    onSetTimer?: (seconds: number, label: string) => void;
-  }
+  options?: ActionExecutionOptions
 ): Promise<void> {
-  if (!action) {
-    return;
-  }
+  if (!action) return;
 
-  if (action.type === "call" && action.phone) {
-    const url = `tel:${action.phone}`;
-    if (await Linking.canOpenURL(url)) {
-      await Linking.openURL(url);
-    } else {
-      Alert.alert("Call", `Dial ${action.phone}`);
-    }
-    return;
-  }
+  const asyncHandlers: Record<string, () => Promise<void>> = {
+    call: () => handleCallAction(action),
+    whatsapp: () => handleWhatsAppAction(action),
+    sms: () => handleSmsAction(action),
+    play_music: () => playMusicAction(action, options),
+    navigate: () => handleNavigateAction(action),
+  };
 
-  if (action.type === "whatsapp" && action.phone) {
-    const cleanPhone = action.phone.replaceAll(/[^\d]/g, "");
-    const text = encodeURIComponent(action.text || "");
-    await Linking.openURL(`https://wa.me/${cleanPhone}?text=${text}`);
-    return;
-  }
-
-  if (action.type === "sms" && action.phone) {
-    const body = encodeURIComponent(action.text || "");
-    await Linking.openURL(`sms:${action.phone}?body=${body}`);
-    return;
-  }
-
-  if (action.type === "play_music") {
-    await playMusicAction(
-      action,
-      options?.serverUrl || "",
-      options?.apiKey || ""
-    );
+  const handler = asyncHandlers[action.type];
+  if (handler) {
+    await handler();
     return;
   }
 
@@ -100,27 +121,14 @@ export async function executeDeviceAction(
     return;
   }
 
-  if (action.type === "navigate" && action.destination) {
-    const q = encodeURIComponent(action.destination);
-    await Linking.openURL(`https://www.google.com/maps/search/?api=1&query=${q}`);
-    return;
-  }
-
-  if (action.type === "schedule_reminder" && action.title) {
-    const dueLabel = action.due_at ? new Date(action.due_at).toLocaleTimeString() : "soon";
-    Alert.alert("Reminder Saved", `${action.title} (${dueLabel})`);
+  if (action.type === "schedule_reminder") {
+    handleReminderAlert(action);
   }
 }
 
 export async function executeDeviceActions(
   actions: AssistantAction[],
-  options?: {
-    serverUrl?: string;
-    apiKey?: string;
-    onSetTimer?: (seconds: number, label: string) => void;
-  }
+  options?: ActionExecutionOptions
 ): Promise<void> {
-  for (const act of actions) {
-    await executeDeviceAction(act, options);
-  }
+  await Promise.all(actions.map((act) => executeDeviceAction(act, options)));
 }
