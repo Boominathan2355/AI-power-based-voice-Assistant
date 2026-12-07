@@ -1,5 +1,10 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { ALLOWED_LANGUAGE_MODES, type LanguageMode, type ServerSettings } from "../types";
+import {
+  ALLOWED_LANGUAGE_MODES,
+  type LanguageMode,
+  type ServerSettings,
+  type VoiceGender,
+} from "../types";
 
 const STORAGE_KEY = "voice_assistant_server_settings_v1";
 
@@ -11,6 +16,7 @@ export const DEFAULT_SETTINGS: ServerSettings = {
   serverUrl: (process.env.EXPO_PUBLIC_SERVER_URL || "").trim() || DEFAULT_SERVER_PLACEHOLDER,
   apiKey: (process.env.EXPO_PUBLIC_API_KEY || "").trim(),
   languageMode: "auto",
+  voiceGender: "female",
 };
 
 interface StoredSettings extends ServerSettings {
@@ -49,8 +55,9 @@ export async function loadSettings(): Promise<ServerSettings> {
     const rawLang = parsed.languageMode as LanguageMode | undefined;
     const languageMode: LanguageMode =
       rawLang && ALLOWED_LANGUAGE_MODES.includes(rawLang) ? rawLang : "auto";
+    const voiceGender: VoiceGender = parsed.voiceGender === "male" ? "male" : "female";
 
-    return { assistantName: storedName, serverUrl, apiKey, languageMode };
+    return { assistantName: storedName, serverUrl, apiKey, languageMode, voiceGender };
   } catch {
     return DEFAULT_SETTINGS;
   }

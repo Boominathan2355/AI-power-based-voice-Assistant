@@ -39,9 +39,10 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
     name: str = "Assistant"
-    asr_model: Literal["tiny", "base", "small"] = "tiny"
+    asr_model: Literal["tiny", "base", "small", "medium"] = "small"
     asr_beam_size: int = Field(default=1, ge=1, le=5)
-    tts_lang: str = "a"
+    tts_lang: str = "b"
+    tts_voice: str = "bf_emma"
     vad_mode: Literal["auto", "webrtc", "energy"] = "auto"
     vad_aggressiveness: int = Field(default=2, ge=0, le=3)
     silence_ms: int = Field(default=800, ge=200, le=5000)

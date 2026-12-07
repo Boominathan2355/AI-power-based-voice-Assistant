@@ -22,6 +22,7 @@ export interface PersistentWsClient {
     filename: string;
     sessionId: string;
     languageMode: string;
+    voiceGender?: "male" | "female";
     callbacks?: WsTurnCallbacks;
   }) => Promise<void>;
   sendChunk: (audioBase64: string) => void;
@@ -30,6 +31,7 @@ export interface PersistentWsClient {
     audioUri: string;
     sessionId: string;
     languageMode: string;
+    voiceGender?: "male" | "female";
     callbacks?: WsTurnCallbacks;
   }) => Promise<TurnResponse>;
   abortTurn: () => void;
@@ -220,7 +222,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
   };
 
   const connect = (): Promise<void> => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (ws?.readyState === WebSocket.OPEN) {
       return Promise.resolve();
     }
     if (connectPromise) {
@@ -295,7 +297,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
   };
 
   const sendJson = (payload: Record<string, unknown>) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (ws?.readyState !== WebSocket.OPEN) {
       throw new Error("WebSocket is not connected");
     }
     ws.send(JSON.stringify(payload));
@@ -310,7 +312,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
     });
 
   return {
-    isConnected: () => Boolean(ws && ws.readyState === WebSocket.OPEN),
+    isConnected: () => Boolean(ws?.readyState === WebSocket.OPEN),
     connect: () => (closedByOwner ? Promise.reject(new Error("Client closed")) : connect()),
     async startStream(params) {
       await connect();
@@ -322,10 +324,11 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
         include_audio: true,
         session_id: params.sessionId,
         language_mode: params.languageMode,
+        voice: params.voiceGender || "female",
       });
     },
     sendChunk(audioBase64: string) {
-      if (audioBase64 && ws && ws.readyState === WebSocket.OPEN) {
+      if (audioBase64 && ws?.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "chunk", audio_base64: audioBase64 }));
       }
     },
@@ -353,6 +356,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
         include_audio: true,
         session_id: params.sessionId,
         language_mode: params.languageMode,
+        voice: params.voiceGender || "female",
       });
       return promise;
     },

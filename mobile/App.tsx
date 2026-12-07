@@ -80,6 +80,7 @@ import type {
   ReminderItem,
   ServerSettings,
   TodoItem,
+  VoiceGender,
 } from "./src/types";
 
 const SESSION_ID = "mobile-default";
@@ -137,6 +138,9 @@ export default function App() {
   const [draftName, setDraftName] = useState(DEFAULT_SETTINGS.assistantName);
   const [draftUrl, setDraftUrl] = useState(DEFAULT_SETTINGS.serverUrl);
   const [draftKey, setDraftKey] = useState(DEFAULT_SETTINGS.apiKey);
+  const [draftVoiceGender, setDraftVoiceGender] = useState<VoiceGender>(
+    DEFAULT_SETTINGS.voiceGender
+  );
   const [savingSettings, setSavingSettings] = useState(false);
   const [clearingMemory, setClearingMemory] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
@@ -220,6 +224,7 @@ export default function App() {
       setDraftName(saved.assistantName);
       setDraftUrl(saved.serverUrl);
       setDraftKey(saved.apiKey);
+      setDraftVoiceGender(saved.voiceGender);
       if (isConfiguredServerUrl(saved.serverUrl)) {
         const ok = await refreshHealth(saved.serverUrl);
         if (ok) {
@@ -347,6 +352,7 @@ export default function App() {
         serverUrl: draftUrl.trim() || DEFAULT_SETTINGS.serverUrl,
         apiKey: draftKey.trim(),
         languageMode: "auto",
+        voiceGender: draftVoiceGender,
       };
       await saveSettings(next);
       setSettings(next);
@@ -469,6 +475,7 @@ export default function App() {
         filename: "stream.aac",
         sessionId: SESSION_ID,
         languageMode: "auto",
+        voiceGender: settings.voiceGender,
         callbacks,
       })
       .then(() => setWsConnected(true))
@@ -594,6 +601,7 @@ export default function App() {
               audioUri,
               sessionId: SESSION_ID,
               languageMode: "auto",
+              voiceGender: settings.voiceGender,
               callbacks,
             });
       await audioQueue.waitUntilDrained();
@@ -612,6 +620,7 @@ export default function App() {
         audioUri,
         sessionId: SESSION_ID,
         languageMode: "auto",
+        voiceGender: settings.voiceGender,
       });
       return { result, streamedChunksPlayed: false };
     }
@@ -679,6 +688,7 @@ export default function App() {
         text,
         sessionId: SESSION_ID,
         languageMode: "auto",
+        voiceGender: settings.voiceGender,
       });
       setThinkingSteps([]);
       await applyTurnResult(result, false);
@@ -771,6 +781,16 @@ export default function App() {
     }
   }
 
+  async function handleToggleVoiceGender(): Promise<void> {
+    const nextGender: VoiceGender = settings.voiceGender === "male" ? "female" : "male";
+    const next: ServerSettings = { ...settings, voiceGender: nextGender };
+    setSettings(next);
+    setDraftVoiceGender(nextGender);
+    await saveSettings(next);
+    showFeedback(`Voice switched to ${nextGender.toUpperCase()}`);
+    addAppLog("info", "voice_gender", `Switched to ${nextGender}`);
+  }
+
   function handleOpenModule(mod: HudModuleKey): void {
     setActiveModule(mod);
     if (connected) {
@@ -844,6 +864,8 @@ export default function App() {
           thinkingSteps={thinkingSteps}
           streamBytesSent={streamBytesSent}
           wsConnected={wsConnected}
+          voiceGender={settings.voiceGender}
+          onToggleVoiceGender={() => void handleToggleVoiceGender()}
           onOpenModule={handleOpenModule}
           onMicPress={() => void handleMicPress()}
           onSendText={(txt) => void handleSendText(txt)}
@@ -996,12 +1018,14 @@ export default function App() {
         draftName={draftName}
         draftUrl={draftUrl}
         draftKey={draftKey}
+        draftVoiceGender={draftVoiceGender}
         saving={savingSettings}
         clearing={clearingMemory}
         modalError={modalError}
         onChangeName={setDraftName}
         onChangeUrl={setDraftUrl}
         onChangeKey={setDraftKey}
+        onChangeVoiceGender={setDraftVoiceGender}
         onClearMemory={() => void handleClearMemory()}
         onCancel={() => {
           setModalError(null);

@@ -97,6 +97,7 @@ export async function sendVoiceTurn(params: {
   audioUri: string;
   sessionId?: string;
   languageMode?: string;
+  voiceGender?: "male" | "female";
 }): Promise<TurnResponse> {
   const baseUrl = normalizeBaseUrl(params.serverUrl);
   const formData = new FormData();
@@ -115,10 +116,11 @@ export async function sendVoiceTurn(params: {
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const session = encodeURIComponent(params.sessionId || "mobile-default");
   const langMode = encodeURIComponent(params.languageMode || "auto");
+  const voiceParam = params.voiceGender ? `&voice=${encodeURIComponent(params.voiceGender)}` : "";
 
   try {
     const response = await fetch(
-      `${baseUrl}/api/v1/turn?include_audio=true&session_id=${session}&language_mode=${langMode}`,
+      `${baseUrl}/api/v1/turn?include_audio=true&session_id=${session}&language_mode=${langMode}${voiceParam}`,
       {
         method: "POST",
         headers: {
@@ -146,6 +148,7 @@ export function sendTextTurn(params: {
   text: string;
   sessionId?: string;
   languageMode?: string;
+  voiceGender?: "male" | "female";
 }): Promise<TurnResponse> {
   return apiJson<TurnResponse>(params.serverUrl, params.apiKey, "/api/v1/chat", {
     method: "POST",
@@ -154,6 +157,7 @@ export function sendTextTurn(params: {
       include_audio: true,
       session_id: params.sessionId || "mobile-default",
       language_mode: params.languageMode || "auto",
+      voice: params.voiceGender || "female",
     }),
   });
 }

@@ -89,7 +89,7 @@ def run_check(settings: Settings) -> int:
         failed = True
 
     try:
-        tts = get_tts(lang_code=settings.tts_lang, cpu_threads=settings.cpu_threads)
+        tts = get_tts(lang_code=settings.tts_lang, cpu_threads=settings.cpu_threads, voice=settings.tts_voice)
         wav = tts.synthesize_wav_bytes("Ready")
         checks["tts"] = "ok" if wav else "error: empty synthesis"
         if not wav:
@@ -166,7 +166,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     logger.info("asr_loaded", elapsed_ms=round((time.perf_counter() - t_asr) * 1000.0, 1))
 
     t_tts = time.perf_counter()
-    tts = get_tts(lang_code=settings.tts_lang, cpu_threads=settings.cpu_threads)
+    tts = get_tts(lang_code=settings.tts_lang, cpu_threads=settings.cpu_threads, voice=settings.tts_voice)
     logger.info("tts_loaded", elapsed_ms=round((time.perf_counter() - t_tts) * 1000.0, 1))
 
     vad_mode = "webrtc" if settings.vad_mode == "webrtc" else "energy"

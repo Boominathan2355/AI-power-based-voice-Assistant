@@ -81,6 +81,7 @@ class TTSRequest(BaseModel):
     """Request payload for text-to-speech synthesis."""
 
     text: str = Field(min_length=1, max_length=1000)
+    voice: str | None = Field(default=None, pattern="^(male|female)$")
 
 
 class ChatRequest(BaseModel):
@@ -90,6 +91,7 @@ class ChatRequest(BaseModel):
     include_audio: bool = True
     session_id: str = Field(default="default", min_length=1, max_length=64)
     language_mode: str = Field(default="auto", pattern="^(auto|english|tamil|thanglish)$")
+    voice: str | None = Field(default=None, pattern="^(male|female)$")
 
 
 class TurnResponse(BaseModel):
@@ -209,6 +211,15 @@ def _transcribe_upload_bytes(
             return asr.transcribe_file(tmp_path)
 
 
+def _synthesize_wav(tts: TTSProtocol, text: str, voice: str | None = None) -> bytes:
+    if voice:
+        try:
+            return tts.synthesize_wav_bytes(text, voice=voice)  # type: ignore[call-arg]
+        except TypeError:
+            pass
+    return tts.synthesize_wav_bytes(text)
+
+
 def _build_turn_response(
     transcript: str,
     language: str,
@@ -218,6 +229,7 @@ def _build_turn_response(
     tts: TTSProtocol,
     *,
     language_mode: str = "auto",
+    voice: str | None = None,
 ) -> TurnResponse:
     resolution = router.resolve(
         transcript,
@@ -226,7 +238,7 @@ def _build_turn_response(
     )
     audio_b64: str | None = None
     if include_audio and resolution.reply:
-        wav_bytes = tts.synthesize_wav_bytes(resolution.reply)
+        wav_bytes = _synthesize_wav(tts, resolution.reply, voice=voice)
         if wav_bytes:
             audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
 
@@ -272,6 +284,7 @@ class _WsStreamState:
     suffix: str = ".aac"
     session_id: str = "default"
     language_mode: str = "auto"
+    voice: str | None = None
     include_audio: bool = True
     transcribing_partial: bool = False
 
@@ -286,6 +299,7 @@ async def _finalize_ws_audio(
     get_asr_service: Callable[[], ASRProtocol],
     get_tts_service: Callable[[], TTSProtocol],
     get_router_service: Callable[[], ActionRouter],
+    voice: str | None = None,
 ) -> None:
     await websocket.send_json({"type": "status", "stage": "transcribing"})
     transcript, language = await asyncio.to_thread(
@@ -343,7 +357,7 @@ async def _finalize_ws_audio(
             }
         )
         for idx, sentence in enumerate(sentences):
-            wav_bytes = await asyncio.to_thread(tts_svc.synthesize_wav_bytes, sentence)
+            wav_bytes = await asyncio.to_thread(_synthesize_wav, tts_svc, sentence, voice)
             if wav_bytes:
                 streamed_chunks = True
                 chunk_b64 = base64.b64encode(wav_bytes).decode("ascii")
@@ -387,6 +401,8 @@ async def _handle_ws_turn(
     if language_mode not in ("auto", "english", "tamil", "thanglish"):
         language_mode = "auto"
     include_audio = bool(payload.get("include_audio", True))
+    raw_voice = str(payload.get("voice") or "").strip().lower()
+    voice = raw_voice if raw_voice in ("male", "female") else None
 
     await _finalize_ws_audio(
         websocket,
@@ -398,6 +414,7 @@ async def _handle_ws_turn(
         get_asr_service,
         get_tts_service,
         get_router_service,
+        voice=voice,
     )
 
 
@@ -490,6 +507,7 @@ async def _handle_ws_stream_end(
         get_asr_service,
         get_tts_service,
         get_router_service,
+        voice=state.voice,
     )
     _append_server_log(log_buffer, "INFO", "ws_stream_turn", "Streamed turn completed")
 
@@ -510,11 +528,13 @@ async def _dispatch_ws_message(
         return
     if msg_type == "start":
         lang = str(msg.get("language_mode") or "auto")
+        raw_voice = str(msg.get("voice") or "").strip().lower()
         state.active = True
         state.buffer.clear()
         state.suffix = _safe_audio_suffix(str(msg.get("filename") or "stream.aac"))
         state.session_id = str(msg.get("session_id") or "default")[:64]
         state.language_mode = lang if lang in ("auto", "english", "tamil", "thanglish") else "auto"
+        state.voice = raw_voice if raw_voice in ("male", "female") else None
         state.include_audio = bool(msg.get("include_audio", True))
         return
     if msg_type == "chunk":
@@ -609,8 +629,10 @@ def _register_voice_routes(
     async def synthesize_speech(payload: TTSRequest) -> Response:
         """Synthesize text into 16-bit PCM WAV audio."""
         wav_bytes = await asyncio.to_thread(
-            get_tts_service().synthesize_wav_bytes,
+            _synthesize_wav,
+            get_tts_service(),
             payload.text,
+            payload.voice,
         )
         if not wav_bytes:
             raise HTTPException(
@@ -628,6 +650,7 @@ def _register_voice_routes(
             str,
             Query(pattern="^(auto|english|tamil|thanglish)$"),
         ] = "auto",
+        voice: Annotated[str | None, Query(pattern="^(male|female)$")] = None,
     ) -> TurnResponse:
         """Run a complete mobile voice turn: ASR -> Router/Brain -> optional TTS."""
         t0 = time.perf_counter()
@@ -649,6 +672,7 @@ def _register_voice_routes(
                 get_router_service(),
                 get_tts_service(),
                 language_mode=language_mode,
+                voice=voice,
             )
 
         result = await asyncio.to_thread(_run_turn)
@@ -681,6 +705,7 @@ def _register_voice_routes(
                 get_router_service(),
                 get_tts_service(),
                 language_mode=payload.language_mode,
+                voice=payload.voice,
             )
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -957,6 +982,7 @@ class _AppContainer:
             self.tts = get_tts(
                 lang_code=self.cfg.tts_lang,
                 cpu_threads=self.cfg.cpu_threads,
+                voice=self.cfg.tts_voice,
             )
         return self.tts
 

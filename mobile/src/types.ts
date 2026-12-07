@@ -42,11 +42,14 @@ export interface HealthResponse {
   llm_provider?: string;
 }
 
+export type VoiceGender = "male" | "female";
+
 export interface ServerSettings {
   assistantName: string;
   serverUrl: string;
   apiKey: string;
   languageMode: LanguageMode;
+  voiceGender: VoiceGender;
 }
 
 export interface ConversationEntry {

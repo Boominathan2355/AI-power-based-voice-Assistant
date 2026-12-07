@@ -10,7 +10,7 @@ import {
 } from "react-native";
 
 import { styles } from "../styles";
-import type { ConversationEntry } from "../types";
+import type { ConversationEntry, VoiceGender } from "../types";
 
 export type VoiceState = "idle" | "recording" | "processing" | "speaking";
 export type HudModuleKey = "tasks" | "expenses" | "studio" | "contacts" | "logs";
@@ -147,6 +147,8 @@ export function VoiceTab(
     thinkingSteps: ThinkingStepItem[];
     streamBytesSent: number;
     wsConnected: boolean;
+    voiceGender: VoiceGender;
+    onToggleVoiceGender: () => void;
     onOpenModule: (module: HudModuleKey) => void;
     onMicPress: () => void;
     onSendText: (text: string) => void;
@@ -263,13 +265,15 @@ export function VoiceTab(
         renderItem={({ item }) => (
           <View style={styles.turnGroup}>
             <View style={styles.userBubble}>
-              <Text style={styles.userBubbleLabel}>YOU // {item.createdAt}</Text>
+              <Text style={styles.userBubbleLabel}>
+                YOU {"//"} {item.createdAt}
+              </Text>
               <Text style={styles.userBubbleText}>{item.transcript}</Text>
             </View>
             <View style={styles.assistantBubble}>
               <View style={styles.cardTop}>
                 <Text style={styles.badge}>
-                  {props.assistantName} // {item.command}
+                  {props.assistantName} {"//"} {item.command}
                 </Text>
               </View>
               <Text style={styles.replyText}>{item.reply}</Text>
@@ -291,6 +295,11 @@ export function VoiceTab(
           <Text style={styles.hudTelemetryText}>
             WS: {props.wsConnected ? "PERSISTENT" : "STANDBY"} · LANG: AUTO
           </Text>
+          <Pressable style={styles.settingsBtn} onPress={props.onToggleVoiceGender}>
+            <Text style={styles.settingsBtnText}>
+              VOICE: {props.voiceGender === "male" ? "MALE" : "FEMALE"}
+            </Text>
+          </Pressable>
           <View style={styles.meterTrack}>
             <View
               style={[

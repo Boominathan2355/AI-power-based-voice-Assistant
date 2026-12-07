@@ -2,6 +2,7 @@ import React from "react";
 import { Modal, Pressable, Text, TextInput, View } from "react-native";
 
 import { styles } from "../styles";
+import type { VoiceGender } from "../types";
 
 export function SettingsModal(
   props: Readonly<{
@@ -9,12 +10,14 @@ export function SettingsModal(
     draftName: string;
     draftUrl: string;
     draftKey: string;
+    draftVoiceGender: VoiceGender;
     saving: boolean;
     clearing: boolean;
     modalError: string | null;
     onChangeName: (val: string) => void;
     onChangeUrl: (val: string) => void;
     onChangeKey: (val: string) => void;
+    onChangeVoiceGender: (val: VoiceGender) => void;
     onClearMemory: () => void;
     onCancel: () => void;
     onSave: () => void;
@@ -42,6 +45,27 @@ export function SettingsModal(
             placeholderTextColor="#666"
             editable={!busy}
           />
+
+          <Text style={styles.label}>Voice Model</Text>
+          <View style={[styles.subTabRow, { paddingHorizontal: 0, paddingTop: 0, marginBottom: 12 }]}>
+            {(["male", "female"] as const).map((gender) => (
+              <Pressable
+                key={gender}
+                style={[styles.subTabBtn, props.draftVoiceGender === gender && styles.subTabBtnActive]}
+                onPress={() => props.onChangeVoiceGender(gender)}
+                disabled={busy}
+              >
+                <Text
+                  style={[
+                    styles.subTabText,
+                    props.draftVoiceGender === gender && styles.subTabTextActive,
+                  ]}
+                >
+                  {gender === "male" ? "MALE (JARVIS)" : "FEMALE"}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
 
           <Text style={styles.label}>Intabox Server URL</Text>
           <TextInput
