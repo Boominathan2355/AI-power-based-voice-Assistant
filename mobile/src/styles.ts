@@ -123,6 +123,11 @@ export const styles = StyleSheet.create({
     justifyContent: "center",
     marginVertical: 8,
   },
+  hudCenterStage: {
+    flex: 1,
+    justifyContent: "center",
+    gap: 12,
+  },
   hudCoreOuter: {
     width: 176,
     height: 176,

@@ -832,5 +832,33 @@ def test_audit_trail_tracks_turns_organizer_settings_claude_and_auth() -> None:
     assert "sk-ant-test" not in str(audit_settings)
 
 
+def test_ai_brain_timeout_logs_error_to_audit_trail() -> None:
+    """LLM failures during turn resolution are recorded as category='error' in audit_logs."""
+    class _TimeoutBrain:
+        def generate(
+            self,
+            prompt: str,
+            *,
+            history: Sequence[tuple[str, str]] | None = None,
+            context: str | None = None,
+        ) -> str:
+            _ = prompt, history, context
+            raise RuntimeError("LLM connection failed: timed out")
+
+    db = AssistantDB(":memory:")
+    client = _make_client(brain=_TimeoutBrain(), db=db)
+    res = client.post(
+        "/api/v1/chat",
+        json={"text": "explain quantum physics", "include_audio": False},
+    )
+    assert res.status_code == 200
+    assert res.json()["command"] == "unmatched"
+
+    err_audit = client.get("/api/v1/audit?category=error").json()
+    assert len(err_audit["items"]) == 1
+    assert err_audit["items"][0]["event"] == "ai_brain_failed"
+    assert "timed out" in err_audit["items"][0]["detail"]
+
+
 
 

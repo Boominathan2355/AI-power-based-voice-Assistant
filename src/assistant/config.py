@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import urllib.parse
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -46,7 +47,7 @@ def _parse_csv_items(
         raise ValueError(f"{field_name} must be a comma-separated string or sequence of strings")
     if lowercase:
         parts = [part.lower() for part in parts]
-    return tuple(parts)
+    return tuple(dict.fromkeys(parts))
 
 
 class Settings(BaseSettings):
@@ -63,6 +64,7 @@ class Settings(BaseSettings):
     name: str = "Assistant"
     asr_model: Literal["tiny", "base", "small", "medium"] = "small"
     asr_beam_size: int = Field(default=1, ge=1, le=5)
+    language_mode: Literal["auto", "english", "tamil", "thanglish"] = "auto"
     tts_lang: str = "b"
     tts_voice: str = "bf_emma"
     vad_mode: Literal["auto", "webrtc", "energy"] = "auto"
@@ -70,7 +72,9 @@ class Settings(BaseSettings):
     silence_ms: int = Field(default=800, ge=200, le=5000)
     max_record_s: int = Field(default=10, ge=2, le=60)
     wake_words: Annotated[tuple[str, ...], NoDecode] = ("assistant", "hey assistant")
+    wake_words_include_name: bool = True
     wake_window_ms: int = Field(default=1500, ge=500, le=5000)
+    ws_partial_asr: bool = False
     ws_host: str = "127.0.0.1"
     ws_port: int = Field(default=8765, ge=1, le=65535)
     api_host: str = "127.0.0.1"
@@ -90,6 +94,9 @@ class Settings(BaseSettings):
     llm_timeout_s: float = Field(default=15.0, ge=1.0, le=120.0)
     llm_max_tokens: int = Field(default=256, ge=16, le=2048)
     llm_memory_turns: int = Field(default=8, ge=0, le=30)
+    llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    llm_retry_count: int = Field(default=1, ge=0, le=3)
+    llm_keep_alive: str = "10m"
     db_path: str = "data/assistant.db"
     music_dir: str = "data/music"
     tesseract_cmd: str | None = None
@@ -104,7 +111,20 @@ class Settings(BaseSettings):
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _parse_cors_origins(cls, value: object) -> tuple[str, ...]:
-        return _parse_csv_items(value, field_name="cors_origins")
+        origins = _parse_csv_items(value, field_name="cors_origins")
+        for origin in origins:
+            if origin == "*":
+                continue
+            parsed = urllib.parse.urlsplit(origin)
+            if (
+                parsed.scheme.lower() not in ("http", "https")
+                or not parsed.netloc
+                or parsed.path not in ("", "/")
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(f"Invalid CORS origin: {origin}")
+        return origins
 
     @field_validator("tesseract_cmd", "api_key", "llm_api_key", mode="before")
     @classmethod
@@ -115,6 +135,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _finalize_runtime_defaults(self) -> Settings:
+        if self.api_allow_insecure and not is_loopback_host(self.api_host) and not self.api_key:
+            raise ValueError(
+                "api_allow_insecure=True on a non-loopback api_host requires api_key"
+            )
         self.cpu_threads = resolve_cpu_threads(self.cpu_threads)
         self.vad_mode = resolve_vad_mode(self.vad_mode)
         clean_name = self.name.strip() or "Assistant"
@@ -122,6 +146,6 @@ class Settings(BaseSettings):
         name_wake = clean_name.lower()
         if "wake_words" not in self.model_fields_set:
             self.wake_words = (name_wake,)
-        elif name_wake not in self.wake_words:
+        elif self.wake_words_include_name and name_wake not in self.wake_words:
             self.wake_words = (name_wake, *self.wake_words)
         return self

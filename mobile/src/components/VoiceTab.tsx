@@ -35,7 +35,7 @@ function getCoreAppearance(
   if (voiceState === "processing") {
     return {
       tag: "NEURAL // TX",
-      label: "THINKING",
+      label: "TAP TO CANCEL",
       color: "#f59e0b",
       glow: "rgba(245, 158, 11, 0.18)",
     };
@@ -60,6 +60,7 @@ function LiveStreamOverlay(
   props: Readonly<{
     assistantName: string;
     voiceState: VoiceState;
+    languageMode: LanguageMode;
     liveTranscript: string | null;
     liveReply: string | null;
     speakingText: string | null;
@@ -93,7 +94,9 @@ function LiveStreamOverlay(
           <Text style={[styles.hudStreamTitle, { color: "#fcd34d" }]}>
             &gt; THINKING // LIVE PIPELINE
           </Text>
-          <Text style={styles.hudStreamMeta}>AUTO-LANG</Text>
+          <Text style={styles.hudStreamMeta}>
+            {props.languageMode === "auto" ? "AUTO-LANG" : props.languageMode.toUpperCase()}
+          </Text>
         </View>
         {props.liveTranscript ? (
           <Text style={styles.hudStreamBody}>{props.liveTranscript}</Text>
@@ -129,7 +132,7 @@ function LiveStreamOverlay(
   return (
     <View style={styles.hudStreamBox}>
       <Text style={[styles.hudStreamMeta, { textAlign: "center" }]}>
-        [ TAP CORE TO START VOICE · AUTO-LANG BY LLM ]
+        [ TAP CORE TO START VOICE · LANG: {props.languageMode.toUpperCase()} ]
       </Text>
     </View>
   );
@@ -150,8 +153,10 @@ export function VoiceTab(
     voiceGender: VoiceGender;
     languageMode: LanguageMode;
     supportedLanguages: readonly LanguageMode[];
+    handsFreeLoop: boolean;
     onToggleVoiceGender: () => void;
     onCycleLanguageMode: () => void;
+    onToggleHandsFreeLoop: () => void;
     onOpenModule: (module: HudModuleKey) => void;
     onMicPress: () => void;
     onSendText: (text: string) => void;
@@ -226,73 +231,75 @@ export function VoiceTab(
         ))}
       </View>
 
-      <View style={styles.hudCoreWrap}>
-        <Pressable
-          onPress={props.onMicPress}
-          disabled={props.voiceState === "processing"}
-        >
-          <Animated.View
-            style={[
-              styles.hudCoreOuter,
-              { borderColor: core.color, transform: [{ rotate }, { scale: pulseAnim }] },
-            ]}
-          >
-            <View style={[styles.hudCoreMid, { borderColor: core.color }]}>
-              <View
-                style={[
-                  styles.hudCoreInner,
-                  { borderColor: core.color, backgroundColor: core.glow },
-                ]}
-              >
-                <Text style={[styles.hudCoreTag, { color: core.color }]}>{core.tag}</Text>
-                <Text style={styles.hudCoreLabel}>{core.label}</Text>
+      <View style={props.history.length === 0 ? styles.hudCenterStage : undefined}>
+        <View style={styles.hudCoreWrap}>
+          <Pressable onPress={props.onMicPress}>
+            <Animated.View
+              style={[
+                styles.hudCoreOuter,
+                { borderColor: core.color, transform: [{ rotate }, { scale: pulseAnim }] },
+              ]}
+            >
+              <View style={[styles.hudCoreMid, { borderColor: core.color }]}>
+                <View
+                  style={[
+                    styles.hudCoreInner,
+                    { borderColor: core.color, backgroundColor: core.glow },
+                  ]}
+                >
+                  <Text style={[styles.hudCoreTag, { color: core.color }]}>{core.tag}</Text>
+                  <Text style={styles.hudCoreLabel}>{core.label}</Text>
+                </View>
               </View>
-            </View>
-          </Animated.View>
-        </Pressable>
+            </Animated.View>
+          </Pressable>
+        </View>
+
+        <LiveStreamOverlay
+          assistantName={props.assistantName}
+          voiceState={props.voiceState}
+          languageMode={props.languageMode}
+          liveTranscript={props.liveTranscript}
+          liveReply={props.liveReply}
+          speakingText={props.speakingText}
+          thinkingSteps={props.thinkingSteps}
+          streamBytesSent={props.streamBytesSent}
+        />
       </View>
 
-      <LiveStreamOverlay
-        assistantName={props.assistantName}
-        voiceState={props.voiceState}
-        liveTranscript={props.liveTranscript}
-        liveReply={props.liveReply}
-        speakingText={props.speakingText}
-        thinkingSteps={props.thinkingSteps}
-        streamBytesSent={props.streamBytesSent}
-      />
-
-      <FlatList
-        style={styles.hudHistoryWrap}
-        data={props.history}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <View style={styles.turnGroup}>
-            <View style={styles.userBubble}>
-              <Text style={styles.userBubbleLabel}>
-                YOU {"//"} {item.createdAt}
-              </Text>
-              <Text style={styles.userBubbleText}>{item.transcript}</Text>
-            </View>
-            <View style={styles.assistantBubble}>
-              <View style={styles.cardTop}>
-                <Text style={styles.badge}>
-                  {props.assistantName} {"//"} {item.command}
+      {props.history.length > 0 ? (
+        <FlatList
+          style={styles.hudHistoryWrap}
+          data={props.history}
+          keyExtractor={(item) => item.id}
+          renderItem={({ item }) => (
+            <View style={styles.turnGroup}>
+              <View style={styles.userBubble}>
+                <Text style={styles.userBubbleLabel}>
+                  YOU {"//"} {item.createdAt}
                 </Text>
+                <Text style={styles.userBubbleText}>{item.transcript}</Text>
               </View>
-              <Text style={styles.replyText}>{item.reply}</Text>
-              {item.audioBase64 || (item.audioChunks && item.audioChunks.length > 0) ? (
-                <Pressable
-                  style={styles.replayBtn}
-                  onPress={() => props.onReplay(item)}
-                >
-                  <Text style={styles.replayText}>REPLAY</Text>
-                </Pressable>
-              ) : null}
+              <View style={styles.assistantBubble}>
+                <View style={styles.cardTop}>
+                  <Text style={styles.badge}>
+                    {props.assistantName} {"//"} {item.command}
+                  </Text>
+                </View>
+                <Text style={styles.replyText}>{item.reply}</Text>
+                {item.audioBase64 || (item.audioChunks && item.audioChunks.length > 0) ? (
+                  <Pressable
+                    style={styles.replayBtn}
+                    onPress={() => props.onReplay(item)}
+                  >
+                    <Text style={styles.replayText}>REPLAY</Text>
+                  </Pressable>
+                ) : null}
+              </View>
             </View>
-          </View>
-        )}
-      />
+          )}
+        />
+      ) : null}
 
       <View style={styles.hudFooter}>
         <View style={styles.hudTelemetryLine}>
@@ -306,6 +313,14 @@ export function VoiceTab(
           >
             <Text style={styles.settingsBtnText}>
               LANG: {props.languageMode.toUpperCase()}
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[styles.settingsBtn, props.handsFreeLoop && styles.settingsBtnActive]}
+            onPress={props.onToggleHandsFreeLoop}
+          >
+            <Text style={styles.settingsBtnText}>
+              LOOP: {props.handsFreeLoop ? "ON" : "OFF"}
             </Text>
           </Pressable>
           <Pressable style={styles.settingsBtn} onPress={props.onToggleVoiceGender}>

@@ -227,7 +227,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         matcher=matcher,
         wake_detector=wake_detector,
         player=player,
+        db=db,
         router=router,
+        language_mode=settings.language_mode,
     )
 
     try:

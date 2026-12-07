@@ -99,13 +99,18 @@ const MAX_APP_LOGS = 120;
 const MAX_HISTORY_ENTRIES = 50;
 const HEALTH_CHECK_INTERVAL_MS = 25 * 60 * 1000;
 const CHUNK_INTERVAL_MS = 150;
-const SILENCE_VAD_MS = 500;
+const SILENCE_VAD_MS = 750;
+const MAX_RECORD_MS = 15000;
+const NO_SPEECH_TIMEOUT_MS = 5500;
+const NOISE_CALIBRATION_MS = 400;
+const DEFAULT_SPEECH_THRESHOLD_DB = -38;
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434";
 const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const CLAUDE_DEFAULT_BASE_URL = "https://api.anthropic.com";
+const GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PROVIDER_MODELS: Record<LlmProvider, string> = {
   none: "qwen2.5:3b",
-  ollama: "qwen2.5:3b",
+  ollama: "gemma3:1b",
   gemini: "gemini-2.0-flash",
   openai: "gpt-4o-mini",
   claude: "claude-3-5-haiku-latest",
@@ -115,7 +120,7 @@ const DEFAULT_LLM_SETTINGS: LlmSettings = {
   llm_model: DEFAULT_PROVIDER_MODELS.ollama,
   has_llm_api_key: false,
   llm_base_url: OLLAMA_DEFAULT_BASE_URL,
-  llm_timeout_s: 15,
+  llm_timeout_s: 30,
   llm_max_tokens: 256,
   llm_memory_turns: 8,
 };
@@ -246,6 +251,7 @@ export default function App() {
   });
   const [auditCategory, setAuditCategory] = useState<AuditCategory>("all");
   const [loadingAudit, setLoadingAudit] = useState(false);
+  const [handsFreeLoop, setHandsFreeLoop] = useState(true);
   const [activeTimer, setActiveTimer] = useState<{
     remaining: number;
     endAtMs: number;
@@ -269,6 +275,9 @@ export default function App() {
   const speechDetectedRef = useRef(false);
   const silenceSinceRef = useRef<number | null>(null);
   const autoStoppingRef = useRef(false);
+  const recordStartMsRef = useRef<number>(0);
+  const noiseSamplesRef = useRef<number[]>([]);
+  const adaptiveThresholdRef = useRef<number>(DEFAULT_SPEECH_THRESHOLD_DB);
   const lastHealthCheckRef = useRef<number>(0);
   const lastSyncedLlmRef = useRef<LlmSettings | null>(null);
   const syncRequestIdRef = useRef<number>(0);
@@ -506,6 +515,20 @@ export default function App() {
     setLoadingLlmSettings(false);
   }
 
+  function reportLlmSyncError(
+    err: unknown,
+    opts?: { showErrorsInModal?: boolean; surfaceAuthBanner?: boolean }
+  ): void {
+    setLlmSynced(false);
+    const msg = err instanceof Error ? err.message : "Failed to load LLM settings";
+    if (opts?.showErrorsInModal) {
+      setModalError(msg);
+    }
+    if (opts?.surfaceAuthBanner && msg.includes("401")) {
+      setErrorMsg(msg);
+    }
+  }
+
   async function syncLlmFromServer(
     url: string,
     key: string,
@@ -527,19 +550,10 @@ export default function App() {
       applyRemoteLlmSettings(remote);
       return true;
     } catch (err) {
-      if (reqId !== syncRequestIdRef.current) {
-        return false;
-      }
-      if (err instanceof Error && err.name === "AbortError") {
-        return false;
-      }
-      setLlmSynced(false);
-      const msg = err instanceof Error ? err.message : "Failed to load LLM settings";
-      if (opts?.showErrorsInModal) {
-        setModalError(msg);
-      }
-      if (opts?.surfaceAuthBanner && msg.includes("401")) {
-        setErrorMsg(msg);
+      const isCurrent = reqId === syncRequestIdRef.current;
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      if (isCurrent && !isAbort) {
+        reportLlmSyncError(err, opts);
       }
       return false;
     } finally {
@@ -590,11 +604,14 @@ export default function App() {
       !currentUrl ||
       currentUrl === OLLAMA_DEFAULT_BASE_URL ||
       currentUrl === OPENAI_DEFAULT_BASE_URL ||
-      currentUrl === CLAUDE_DEFAULT_BASE_URL;
+      currentUrl === CLAUDE_DEFAULT_BASE_URL ||
+      currentUrl === GEMINI_DEFAULT_BASE_URL;
     if (nextProvider === "openai" && isDefaultUrl) {
       setDraftLlmBaseUrl(OPENAI_DEFAULT_BASE_URL);
     } else if (nextProvider === "claude" && isDefaultUrl) {
       setDraftLlmBaseUrl(CLAUDE_DEFAULT_BASE_URL);
+    } else if (nextProvider === "gemini" && isDefaultUrl) {
+      setDraftLlmBaseUrl(GEMINI_DEFAULT_BASE_URL);
     } else if (nextProvider === "ollama" && isDefaultUrl) {
       setDraftLlmBaseUrl(OLLAMA_DEFAULT_BASE_URL);
     }
@@ -675,6 +692,26 @@ export default function App() {
     };
   }
 
+  async function pushOrSyncLlmOnSave(
+    next: ServerSettings,
+    llmPayload: LlmSettingsUpdate | undefined
+  ): Promise<boolean> {
+    if (llmPayload) {
+      try {
+        const updated = await updateLlmSettings(next.serverUrl, next.apiKey, llmPayload);
+        applyRemoteLlmSettings(updated);
+        return true;
+      } catch (err) {
+        setModalError(err instanceof Error ? err.message : "Failed to update LLM settings on server");
+        return false;
+      }
+    }
+    if (!isConfiguredServerUrl(next.serverUrl)) {
+      return true;
+    }
+    return syncLlmFromServer(next.serverUrl, next.apiKey, { showErrorsInModal: true });
+  }
+
   async function handleSaveSettings(): Promise<void> {
     setModalError(null);
     cancelPendingLlmSync();
@@ -696,13 +733,14 @@ export default function App() {
 
     setSavingSettings(true);
     try {
+      const nextLang = supportedLanguages.includes(draftLanguageMode)
+        ? draftLanguageMode
+        : (supportedLanguages[0] ?? "auto");
       const next: ServerSettings = {
         assistantName: draftName.trim() || DEFAULT_ASSISTANT_NAME,
         serverUrl: rawUrl,
         apiKey: draftKey.trim(),
-        languageMode: supportedLanguages.includes(draftLanguageMode)
-          ? draftLanguageMode
-          : supportedLanguages[0] ?? "auto",
+        languageMode: nextLang,
         voiceGender: draftVoiceGender,
       };
       const ok = await refreshHealth(next.serverUrl);
@@ -710,24 +748,8 @@ export default function App() {
         setModalError(`Cannot connect to ${next.serverUrl}. Check URL and server status.`);
         return;
       }
-
-      if (llmPayload) {
-        try {
-          const updated = await updateLlmSettings(next.serverUrl, next.apiKey, llmPayload);
-          applyRemoteLlmSettings(updated);
-        } catch (err) {
-          setModalError(
-            err instanceof Error ? err.message : "Failed to update LLM settings on server"
-          );
-          return;
-        }
-      } else if (isConfiguredServerUrl(next.serverUrl)) {
-        const synced = await syncLlmFromServer(next.serverUrl, next.apiKey, {
-          showErrorsInModal: true,
-        });
-        if (!synced) {
-          return;
-        }
+      if (!(await pushOrSyncLlmOnSave(next, llmPayload))) {
+        return;
       }
 
       await saveSettings(next);
@@ -897,6 +919,80 @@ export default function App() {
     streamStartPromiseRef.current = startPromise;
   }
 
+  async function cancelSilentRecording(active: Audio.Recording): Promise<void> {
+    stopChunkStreaming();
+    wsClientRef.current?.abortTurn();
+    autoLoopRef.current = false;
+    await stopRecording(active).catch(() => undefined);
+    setAudioLevel(0);
+    setLiveTranscript(null);
+    setVoiceState("idle");
+    showFeedback("No speech detected — tap core to speak");
+    addAppLog("info", "mic_silence_timeout", "Auto-stopped after 5.5s silence");
+  }
+
+  function updateAdaptiveNoiseThreshold(db: number, elapsedMs: number): void {
+    if (elapsedMs <= NOISE_CALIBRATION_MS && !speechDetectedRef.current) {
+      noiseSamplesRef.current.push(db);
+      const count = noiseSamplesRef.current.length;
+      if (count > 0) {
+        const avgNoise = noiseSamplesRef.current.reduce((a, b) => a + b, 0) / count;
+        adaptiveThresholdRef.current = Math.max(-42, Math.min(-24, avgNoise + 10));
+      }
+    }
+  }
+
+  function handleVadMeterSample(
+    db: number,
+    myTurnId: number,
+    audioQueue: AudioChunkQueue,
+    callbacks: WsTurnCallbacks
+  ): void {
+    if (autoStoppingRef.current) return;
+    const elapsedMs = Date.now() - recordStartMsRef.current;
+    updateAdaptiveNoiseThreshold(db, elapsedMs);
+
+    if (elapsedMs >= MAX_RECORD_MS) {
+      autoStoppingRef.current = true;
+      const active = recordingRef.current;
+      recordingRef.current = null;
+      if (active) {
+        void submitRecordedTurn(active, audioQueue, callbacks, myTurnId);
+      }
+      return;
+    }
+
+    if (db > adaptiveThresholdRef.current) {
+      speechDetectedRef.current = true;
+      silenceSinceRef.current = null;
+      return;
+    }
+
+    if (!autoLoopRef.current) return;
+
+    if (!speechDetectedRef.current) {
+      if (elapsedMs >= NO_SPEECH_TIMEOUT_MS) {
+        autoStoppingRef.current = true;
+        const active = recordingRef.current;
+        recordingRef.current = null;
+        if (active) {
+          void cancelSilentRecording(active);
+        }
+      }
+      return;
+    }
+
+    silenceSinceRef.current ??= Date.now();
+    if (Date.now() - silenceSinceRef.current >= SILENCE_VAD_MS) {
+      autoStoppingRef.current = true;
+      const active = recordingRef.current;
+      recordingRef.current = null;
+      if (active) {
+        void submitRecordedTurn(active, audioQueue, callbacks, myTurnId);
+      }
+    }
+  }
+
   async function beginListening(): Promise<void> {
     if (micStartingRef.current) {
       showFeedback("Microphone is starting...");
@@ -922,6 +1018,9 @@ export default function App() {
       speechDetectedRef.current = false;
       silenceSinceRef.current = null;
       autoStoppingRef.current = false;
+      recordStartMsRef.current = Date.now();
+      noiseSamplesRef.current = [];
+      adaptiveThresholdRef.current = DEFAULT_SPEECH_THRESHOLD_DB;
       streamCancelledRef.current = false;
       streamOffsetRef.current = 0;
       streamStartPromiseRef.current = null;
@@ -948,22 +1047,7 @@ export default function App() {
       activeCallbacksRef.current = callbacks;
       const started = await startRecording((level01, db) => {
         setAudioLevel(level01);
-        if (!autoLoopRef.current || autoStoppingRef.current) return;
-
-        if (db > -38) {
-          speechDetectedRef.current = true;
-          silenceSinceRef.current = null;
-        } else if (speechDetectedRef.current) {
-          silenceSinceRef.current ??= Date.now();
-          if (Date.now() - silenceSinceRef.current >= SILENCE_VAD_MS) {
-            autoStoppingRef.current = true;
-            const active = recordingRef.current;
-            recordingRef.current = null;
-            if (active) {
-              void submitRecordedTurn(active, audioQueue, callbacks, myTurnId);
-            }
-          }
-        }
+        handleVadMeterSample(db, myTurnId, audioQueue, callbacks);
       });
 
       if (turnTokenRef.current !== myTurnId) {
@@ -1133,9 +1217,28 @@ export default function App() {
     }
   }
 
+  async function cancelActiveProcessingTurn(): Promise<void> {
+    turnTokenRef.current += 1;
+    autoLoopRef.current = false;
+    stopChunkStreaming();
+    activeAudioQueueRef.current?.stopAll();
+    await stopPlayback();
+    wsClientRef.current?.abortTurn();
+    setLiveTranscript(null);
+    setLiveReply(null);
+    setSpeakingText(null);
+    setThinkingSteps([]);
+    setVoiceState("idle");
+    showFeedback("Turn cancelled");
+    addAppLog("info", "turn_cancelled", "User aborted in-flight processing turn");
+  }
+
   async function handleMicPress(): Promise<void> {
-    if (voiceState === "processing") return;
     setErrorMsg(null);
+    if (voiceState === "processing") {
+      await cancelActiveProcessingTurn();
+      return;
+    }
 
     if (voiceState === "speaking") {
       turnTokenRef.current += 1;
@@ -1144,13 +1247,13 @@ export default function App() {
       wsClientRef.current?.abortTurn();
       setSpeakingText(null);
       setVoiceState("idle");
-      autoLoopRef.current = true;
+      autoLoopRef.current = handsFreeLoop;
       await beginListening();
       return;
     }
 
     if (voiceState === "idle") {
-      autoLoopRef.current = true;
+      autoLoopRef.current = handsFreeLoop;
       await beginListening();
       return;
     }
@@ -1172,12 +1275,12 @@ export default function App() {
 
   async function handleReplay(entry: ConversationEntry): Promise<void> {
     if (voiceState !== "idle") return;
-    const chunks =
-      entry.audioChunks && entry.audioChunks.length > 0
-        ? entry.audioChunks
-        : entry.audioBase64
-          ? [entry.audioBase64]
-          : [];
+    let chunks: string[] = [];
+    if (entry.audioChunks && entry.audioChunks.length > 0) {
+      chunks = entry.audioChunks;
+    } else if (entry.audioBase64) {
+      chunks = [entry.audioBase64];
+    }
     if (chunks.length === 0) return;
 
     const replayTurnId = ++turnTokenRef.current;
@@ -1248,6 +1351,17 @@ export default function App() {
     await saveSettings(next);
     showFeedback(`Voice switched to ${nextGender.toUpperCase()}`);
     addAppLog("info", "voice_gender", `Switched to ${nextGender}`);
+  }
+
+  function handleToggleHandsFreeLoop(): void {
+    setHandsFreeLoop((prev) => {
+      const next = !prev;
+      if (voiceState === "recording") {
+        autoLoopRef.current = next;
+      }
+      showFeedback(next ? "Hands-free loop ON" : "Single-turn mode");
+      return next;
+    });
   }
 
   async function handleCycleLanguageMode(): Promise<void> {
@@ -1340,8 +1454,10 @@ export default function App() {
           voiceGender={settings.voiceGender}
           languageMode={settings.languageMode}
           supportedLanguages={supportedLanguages}
+          handsFreeLoop={handsFreeLoop}
           onToggleVoiceGender={() => void handleToggleVoiceGender()}
           onCycleLanguageMode={() => void handleCycleLanguageMode()}
+          onToggleHandsFreeLoop={handleToggleHandsFreeLoop}
           onOpenModule={handleOpenModule}
           onMicPress={() => void handleMicPress()}
           onSendText={(txt) => void handleSendText(txt)}

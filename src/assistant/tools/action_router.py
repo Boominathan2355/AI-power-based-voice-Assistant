@@ -76,26 +76,35 @@ _PLAY_MUSIC_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_MUSIC_PLAY_RE = re.compile(
-    r"^(?:a\s+game|chess|cricket|football|soccer|cards|tennis|badminton)\b|\bgame$",
+    r"^(?:a\s+game|a\s+movie|the\s+news|my\s+voicemail|back|chess|cricket|"
+    r"football|soccer|cards|tennis|badminton)\b|\bgame$",
     re.IGNORECASE,
 )
 _CONFIRM_YES_RE = re.compile(
-    r"^(?:yes|yeah|yep|confirm|ok|okay|sure|proceed|do\s+it)(?:\s+please)?[.!]?$",
+    r"^(?:yes|yeah|yep|confirm(?:\s+it)?|ok|okay|sure|yeah\s+sure|ok\s+sure|"
+    r"proceed|go\s+ahead|do\s+it|please\s+do)(?:\s+please)?[.!]?$",
     re.IGNORECASE,
 )
 _CONFIRM_NO_RE = re.compile(
-    r"^(?:no|nope|cancel|stop|abort|never\s+mind)[.!]?$",
+    r"^(?:no|nope|nah|cancel|stop|abort|never\s+mind|forget\s+it|"
+    r"not\s+now|no\s+thanks|do\s+not|don't)[.!]?$",
     re.IGNORECASE,
 )
-_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*([\s\S]*?)\s*```$", re.IGNORECASE)
-_FOR_SPLIT_RE = re.compile(r"\s+for\s+", re.IGNORECASE)
-_TO_SPLIT_RE = re.compile(r"\s+to(?:\s+|$)", re.IGNORECASE)
+_TO_SPLIT_RE = re.compile(r"\s+to\b\s*", re.IGNORECASE)
 _REMIND_AT_HEAD_RE = re.compile(
     r"^remind me (?:(tomorrow) )?at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?$",
     re.IGNORECASE,
 )
-_TIMER_HEAD_RE = re.compile(r"^(?:set (?:a )?)?(\d{1,4})\s*([a-z]+) timer$", re.IGNORECASE)
-_TIMER_FOR_HEAD_RE = re.compile(r"^(?:set (?:a )?)?timer for (\d{1,4})\s*([a-z]+)$", re.IGNORECASE)
+_REMIND_TO_AT_RE = re.compile(
+    r"^remind\s+me\s+to\s+(.{1,120}?)\s+(?:(tomorrow)\s+)?at\s+"
+    r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$",
+    re.IGNORECASE,
+)
+_TIMER_UNIFIED_RE = re.compile(
+    r"^(?:set\s+(?:a\s+)?)?(?:timer\s+for\s+)?(\d{1,4})\s*([a-z]+)"
+    r"(?:\s+timer)?(?:\s+for\s+(.+))?$",
+    re.IGNORECASE,
+)
 _EXPENSE_RE = re.compile(
     r"^(?:spent|paid)\s+(\d+(?:\.\d{1,2})?)\s+(?:on|for)\s+(.{1,120})$",
     re.IGNORECASE,
@@ -169,11 +178,54 @@ def _resolve_phone_target(
     return clean, None
 
 
-def _try_parse_llm_actions(raw: str) -> list[dict[str, Any]]:
+def _strip_code_fence(raw: str) -> str:
     text = raw.strip()
-    fence_match = _CODE_FENCE_RE.match(text)
-    if fence_match:
-        text = fence_match.group(1).strip()
+    if not text.startswith("```"):
+        return text
+    first_newline = text.find("\n")
+    text = text[first_newline + 1 :] if first_newline != -1 else text[3:]
+    if text.endswith("```"):
+        text = text[:-3]
+    return text.strip()
+
+
+def _str_arg(payload: dict[str, Any], key: str, default: str = "") -> str:
+    val = payload.get(key)
+    return str(val) if val else default
+
+
+def _num_arg(payload: dict[str, Any], key: str, default: float) -> float:
+    val = payload.get(key)
+    return float(val) if val not in (None, "") else default
+
+
+def _parse_delay_minutes(delay: Any) -> int | None:
+    if isinstance(delay, (int, float)):
+        return max(1, int(round(float(delay))))
+    return None
+
+
+def _resolve_reminder_hour(
+    hour: int, minute: int, meridiem: str | None
+) -> tuple[int | None, str | None]:
+    if minute < 0 or minute > 59:
+        return None, "Please specify valid minutes between 0 and 59."
+    if not meridiem:
+        if hour < 0 or hour > 23:
+            return None, "Please specify a valid hour between 0 and 23."
+        return hour, None
+    if hour < 1 or hour > 12:
+        return None, "Please specify an hour between 1 and 12 with AM or PM."
+    mer = meridiem.lower()
+    if mer == "pm" and hour < 12:
+        return hour + 12, None
+    if mer == "am" and hour == 12:
+        return 0, None
+    return hour, None
+
+
+def _try_parse_llm_actions(raw: str) -> list[dict[str, Any]]:
+    text = _strip_code_fence(raw)
     if not (text.startswith(("{", "[")) and text.endswith(("}", "]"))):
         return []
     try:
@@ -222,6 +274,7 @@ class ActionRouter:
 
     def _store_pending_confirmation(self, session_id: str, actions: list[dict[str, Any]]) -> None:
         with self._confirm_lock:
+            self._pending_confirmations.pop(session_id, None)
             if len(self._pending_confirmations) >= 100:
                 oldest = next(iter(self._pending_confirmations))
                 self._pending_confirmations.pop(oldest, None)
@@ -332,16 +385,14 @@ class ActionRouter:
             deduped.append(item)
         return deduped
 
-    def _validate_and_execute_actions(
+    def _validate_actions_batch(
         self,
-        actions: list[dict[str, Any]],
+        unique_actions: list[dict[str, Any]],
         *,
         user_text: str,
         session_id: str,
-        language_mode: str = "auto",
-        memory_turns_override: int | None = None,
-    ) -> TurnResolution:
-        unique_actions = self._deduplicate_actions(actions)
+        memory_turns_override: int | None,
+    ) -> tuple[list[dict[str, Any]], TurnResolution | None]:
         validated_payloads: list[dict[str, Any]] = []
         for item in unique_actions:
             verdict = validate_action_payload(item, db=self._db)
@@ -355,50 +406,84 @@ class ActionRouter:
                     reply,
                     memory_turns_override=memory_turns_override,
                 )
-                return TurnResolution(command="clarify", reply=reply)
+                return [], TurnResolution(command="clarify", reply=reply)
             validated_payloads.append(verdict.payload)
+        return validated_payloads, None
 
-        results: list[TurnResolution] = []
-        for item in validated_payloads:
-            act_name = str(item.get("action") or "action")
-            try:
-                res_item = self._execute_dynamic_action(item, language_mode=language_mode)
-                results.append(res_item)
-                if self._db is not None:
-                    with contextlib.suppress(Exception):
-                        self._db.add_audit_log(
-                            "action",
-                            f"action:{act_name}",
-                            status="ok" if res_item.action else "warn",
-                            detail=res_item.reply[:200],
-                        )
-            except Exception as exc:
-                logger.warning("dynamic_action_failed", action=act_name, error=str(exc))
-                if self._db is not None:
-                    with contextlib.suppress(Exception):
-                        self._db.add_audit_log(
-                            "action",
-                            f"action:{act_name}",
-                            status="error",
-                            detail=str(exc)[:200],
-                        )
-                results.append(
-                    TurnResolution(
-                        command=str(item.get("action") or "error"),
-                        reply=f"Could not complete {item.get('action') or 'action'}.",
-                    )
-                )
+    def _audit_action(self, action_name: str, *, status: str, detail: str) -> None:
+        if self._db is None:
+            return
+        with contextlib.suppress(Exception):
+            self._db.add_audit_log(
+                "action",
+                f"action:{action_name}",
+                status=status,
+                detail=detail[:200],
+            )
 
-        combined_reply = ". ".join(r.reply for r in results if r.reply)
-        all_actions = [r.action for r in results if r.action is not None]
-        action_summary = ", ".join(
-            f"{r.command}:{'ok' if r.action else 'text'}" for r in results
+    def _execute_validated_action(
+        self,
+        item: dict[str, Any],
+        *,
+        session_id: str,
+        language_mode: str,
+    ) -> TurnResolution:
+        act_name = _str_arg(item, "action", "action")
+        try:
+            res_item = self._execute_dynamic_action(
+                item,
+                session_id=session_id,
+                language_mode=language_mode,
+            )
+            self._audit_action(
+                act_name,
+                status="ok" if res_item.action else "warn",
+                detail=res_item.reply,
+            )
+            return res_item
+        except Exception as exc:
+            logger.warning("dynamic_action_failed", action=act_name, error=str(exc))
+            self._audit_action(act_name, status="error", detail=str(exc))
+            return TurnResolution(
+                command=act_name,
+                reply=f"Could not complete {act_name}.",
+            )
+
+    def _validate_and_execute_actions(
+        self,
+        actions: list[dict[str, Any]],
+        *,
+        user_text: str,
+        session_id: str,
+        language_mode: str = "auto",
+        memory_turns_override: int | None = None,
+    ) -> TurnResolution:
+        unique_actions = self._deduplicate_actions(actions)
+        validated_payloads, early_res = self._validate_actions_batch(
+            unique_actions,
+            user_text=user_text,
+            session_id=session_id,
+            memory_turns_override=memory_turns_override,
         )
+        if early_res is not None:
+            return early_res
+
+        results = [
+            self._execute_validated_action(
+                item,
+                session_id=session_id,
+                language_mode=language_mode,
+            )
+            for item in validated_payloads
+        ]
+
+        parts = [r.reply.strip().rstrip(".") for r in results if r.reply and r.reply.strip()]
+        combined_reply = ". ".join(parts)
+        all_actions = [r.action for r in results if r.action is not None]
         self._record_memory(
             session_id,
             user_text,
             combined_reply,
-            action_summary=action_summary,
             memory_turns_override=memory_turns_override,
         )
         return TurnResolution(
@@ -441,12 +526,31 @@ class ActionRouter:
                 context=self._build_live_context(language_mode),
             )
         except Exception as exc:
-            logger.warning("ai_brain_failed", error=str(exc))
+            logger.warning("ai_brain_failed", session_id=session_id, error=str(exc))
+            if self._db is not None:
+                with contextlib.suppress(Exception):
+                    self._db.add_audit_log(
+                        "error",
+                        "ai_brain_failed",
+                        status="error",
+                        detail=f"session={session_id} {str(exc)[:220]}",
+                    )
             return None
         if not raw_reply:
             return None
         actions = _try_parse_llm_actions(raw_reply)
         if not actions:
+            stripped_reply = raw_reply.lstrip()
+            looks_like_json = (
+                stripped_reply.startswith(('{"', "[{"))
+                or '"action"' in stripped_reply[:80]
+            )
+            if looks_like_json:
+                logger.warning("ai_brain_malformed_json", session_id=session_id)
+                return TurnResolution(
+                    command="clarify",
+                    reply="Sorry, I could not complete that request. Please try again.",
+                )
             self._record_memory(
                 session_id,
                 text,
@@ -469,7 +573,6 @@ class ActionRouter:
         user_text: str,
         reply: str,
         *,
-        action_summary: str = "",
         memory_turns_override: int | None = None,
     ) -> None:
         if memory_turns_override is not None:
@@ -480,8 +583,7 @@ class ActionRouter:
         if self._db is None or turns <= 0:
             return
         self._db.append_memory(session_id, "user", user_text)
-        stored_reply = f"{reply} [actions: {action_summary}]" if action_summary else reply
-        self._db.append_memory(session_id, "assistant", stored_reply)
+        self._db.append_memory(session_id, "assistant", reply)
 
     def _try_fast_action(
         self,
@@ -534,22 +636,26 @@ class ActionRouter:
         return None
 
     def _match_timer(self, text: str) -> TurnResolution | None:
-        parts = _FOR_SPLIT_RE.split(text, maxsplit=1)
-        if len(parts) == 2:
-            # Handle labels containing "for" cleanly by splitting on the last case-insensitive match
-            matches = list(_FOR_SPLIT_RE.finditer(text))
-            last_sep = matches[-1]
-            head = text[: last_sep.start()]
-            label = text[last_sep.end() :]
-            match = _TIMER_HEAD_RE.match(head) or _TIMER_FOR_HEAD_RE.match(head)
-            if match and match.group(2).lower() in _VALID_TIMER_UNITS:
-                return self._do_set_timer(int(match.group(1)), match.group(2), label)
-        match = _TIMER_HEAD_RE.match(text) or _TIMER_FOR_HEAD_RE.match(text)
+        match = _TIMER_UNIFIED_RE.match(text)
         if match and match.group(2).lower() in _VALID_TIMER_UNITS:
-            return self._do_set_timer(int(match.group(1)), match.group(2), "")
+            lowered = text.lower()
+            if "timer" in lowered or lowered.startswith("set "):
+                return self._do_set_timer(
+                    int(match.group(1)),
+                    match.group(2),
+                    match.group(3) or "",
+                )
         return None
 
     def _match_reminder(self, text: str) -> TurnResolution | None:
+        if m := _REMIND_TO_AT_RE.match(text):
+            return self._do_add_reminder_at(
+                m.group(1),
+                int(m.group(3)),
+                int(m.group(4) or 0),
+                m.group(5),
+                tomorrow=bool(m.group(2)),
+            )
         to_parts = _TO_SPLIT_RE.split(text, maxsplit=1)
         if len(to_parts) == 2:
             rem_head, rem_title = to_parts
@@ -622,72 +728,75 @@ class ActionRouter:
         self,
         payload: dict[str, Any],
         *,
+        session_id: str = "default",
         language_mode: str = "auto",
     ) -> TurnResolution:
-        action_name = str(payload.get("action", "")).strip().lower()
-        custom_reply = str(payload.get("reply") or "").strip()
-
-        if action_name in ("whatsapp", "sms"):
-            return self._do_message(
-                action_name,
-                str(payload.get("target") or ""),
-                str(payload.get("text") or ""),
-                custom_reply=custom_reply,
-            )
-        if action_name == "add_reminder":
-            delay = payload.get("delay_minutes")
-            due_at = payload.get("due_at")
-            return self._do_add_reminder(
-                str(payload.get("title") or ""),
-                delay_minutes=(
-                    max(1, int(round(float(delay)))) if isinstance(delay, (int, float)) else None
-                ),
-                due_at_iso=str(due_at) if isinstance(due_at, str) and due_at else None,
-            )
+        action_name = _str_arg(payload, "action").strip().lower()
+        custom_reply = _str_arg(payload, "reply").strip()
+        due_at = payload.get("due_at")
+        due_at_iso = due_at if isinstance(due_at, str) and due_at else None
 
         handlers: dict[str, Callable[[], TurnResolution]] = {
-            "call": lambda: self._do_call(
-                str(payload.get("target") or ""), custom_reply=custom_reply
+            "whatsapp": lambda: self._do_message(
+                "whatsapp",
+                _str_arg(payload, "target"),
+                _str_arg(payload, "text"),
+                custom_reply=custom_reply,
             ),
-            "add_todo": lambda: self._do_add_todo(str(payload.get("title") or "")),
+            "sms": lambda: self._do_message(
+                "sms",
+                _str_arg(payload, "target"),
+                _str_arg(payload, "text"),
+                custom_reply=custom_reply,
+            ),
+            "add_reminder": lambda: self._do_add_reminder(
+                _str_arg(payload, "title"),
+                delay_minutes=_parse_delay_minutes(payload.get("delay_minutes")),
+                due_at_iso=due_at_iso,
+            ),
+            "call": lambda: self._do_call(
+                _str_arg(payload, "target"), custom_reply=custom_reply
+            ),
+            "add_todo": lambda: self._do_add_todo(_str_arg(payload, "title")),
             "list_todos": self._do_list_todos,
-            "complete_todo": lambda: self._do_complete_todo(str(payload.get("title") or "")),
+            "complete_todo": lambda: self._do_complete_todo(_str_arg(payload, "title")),
             "list_reminders": self._do_list_reminders,
-            "add_note": lambda: self._do_add_note(str(payload.get("content") or "")),
+            "add_note": lambda: self._do_add_note(_str_arg(payload, "content")),
             "list_notes": self._do_list_notes,
             "play_music": lambda: self._do_play_music(
-                str(payload.get("query") or ""),
-                provider=str(payload.get("provider") or "auto"),
+                _str_arg(payload, "query"),
+                provider=_str_arg(payload, "provider", "auto"),
                 custom_reply=custom_reply,
             ),
             "set_timer": lambda: self._do_set_timer(
-                int(round(float(payload.get("seconds") or 60))),
+                int(round(_num_arg(payload, "seconds", 60.0))),
                 "seconds",
-                str(payload.get("label") or ""),
+                _str_arg(payload, "label"),
             ),
             "add_expense": lambda: self._do_add_expense(
-                float(payload.get("amount") or 0),
-                str(payload.get("description") or ""),
-                category=str(payload.get("category") or ""),
-                currency=str(payload.get("currency") or "INR"),
+                _num_arg(payload, "amount", 0.0),
+                _str_arg(payload, "description"),
+                category=_str_arg(payload, "category"),
+                currency=_str_arg(payload, "currency", "INR"),
                 confirmed=bool(payload.get("_confirmed", False)),
+                session_id=session_id,
             ),
             "expense_summary": lambda: self._do_expense_summary(
-                str(payload.get("period") or "today"),
+                _str_arg(payload, "period", "today"),
             ),
             "briefing": self._do_briefing,
-            "navigate": lambda: self._do_navigate(str(payload.get("destination") or "")),
+            "navigate": lambda: self._do_navigate(_str_arg(payload, "destination")),
             "write_story": lambda: self._do_create_studio_item(
-                "story", str(payload.get("topic") or ""), language_mode=language_mode
+                "story", _str_arg(payload, "topic"), language_mode=language_mode
             ),
             "write_song": lambda: self._do_create_studio_item(
-                "song", str(payload.get("topic") or ""), language_mode=language_mode
+                "song", _str_arg(payload, "topic"), language_mode=language_mode
             ),
             "create_idea": lambda: self._do_create_studio_item(
-                "idea", str(payload.get("topic") or ""), language_mode=language_mode
+                "idea", _str_arg(payload, "topic"), language_mode=language_mode
             ),
             "list_creations": lambda: self._do_list_creations(
-                str(payload.get("kind") or "story")
+                _str_arg(payload, "kind", "story")
             ),
         }
         handler = handlers.get(action_name)
@@ -762,9 +871,10 @@ class ActionRouter:
         if not items:
             return TurnResolution(command="list_todos", reply="Your to-do list is empty")
         names = ", ".join(str(item["title"]) for item in items[:5])
+        more = f" (and {len(items) - 5} more)" if len(items) > 5 else ""
         return TurnResolution(
             command="list_todos",
-            reply=f"You have {len(items)} pending tasks: {names}",
+            reply=f"You have {len(items)} pending tasks: {names}{more}",
         )
 
     def _do_complete_todo(self, title: str) -> TurnResolution:
@@ -803,8 +913,9 @@ class ActionRouter:
                 reply=f"When should I remind you about {title.strip()}?",
             )
         reminder = self._db.add_reminder(title, due_at)
+        unit_label = "minute" if delay_minutes == 1 else "minutes"
         reply = (
-            f"Reminder set for {delay_minutes} minutes: {reminder['title']}"
+            f"Reminder set for {delay_minutes} {unit_label}: {reminder['title']}"
             if delay_minutes and not due_at_iso
             else f"Reminder set: {reminder['title']}"
         )
@@ -897,7 +1008,8 @@ class ActionRouter:
                     "Choose spotify, youtube_music, youtube, or auto."
                 ),
             )
-        clean_query = query.strip() or "top hits"
+        clean_query = "".join(ch for ch in query if ord(ch) >= 32 and ord(ch) != 127).strip()[:120]
+        clean_query = clean_query or "top hits"
         if clean_provider == "auto":
             local_track = self._find_local_track(clean_query)
             if local_track is not None:
@@ -933,30 +1045,12 @@ class ActionRouter:
         *,
         tomorrow: bool = False,
     ) -> TurnResolution:
-        if minute < 0 or minute > 59:
+        resolved_hour, error_reply = _resolve_reminder_hour(hour, minute, meridiem)
+        if error_reply is not None or resolved_hour is None:
             return TurnResolution(
                 command="add_reminder",
-                reply="Please specify valid minutes between 0 and 59.",
+                reply=error_reply or "Please specify a valid reminder time.",
             )
-        if meridiem:
-            if hour < 1 or hour > 12:
-                return TurnResolution(
-                    command="add_reminder",
-                    reply="Please specify an hour between 1 and 12 with AM or PM.",
-                )
-            mer = meridiem.lower()
-            resolved_hour = hour
-            if mer == "pm" and resolved_hour < 12:
-                resolved_hour += 12
-            elif mer == "am" and resolved_hour == 12:
-                resolved_hour = 0
-        else:
-            if hour < 0 or hour > 23:
-                return TurnResolution(
-                    command="add_reminder",
-                    reply="Please specify a valid hour between 0 and 23.",
-                )
-            resolved_hour = hour
         now_local = datetime.now().astimezone()
         target = now_local.replace(
             hour=resolved_hour,
@@ -999,9 +1093,11 @@ class ActionRouter:
                 reply="Please specify a valid timer duration between 1 second and 24 hours.",
             )
         clean_label = label.strip() or "Timer"
+        unit_l = unit.lower().rstrip("s")
+        display_unit = unit_l if amount == 1 else f"{unit_l}s"
         return TurnResolution(
             command="set_timer",
-            reply=f"{clean_label} set for {amount} {unit}",
+            reply=f"{clean_label} set for {amount} {display_unit}",
             action={"type": "set_timer", "seconds": seconds, "label": clean_label},
         )
 
@@ -1113,7 +1209,7 @@ class ActionRouter:
         )
 
     def _do_navigate(self, destination: str) -> TurnResolution:
-        clean = destination.strip()
+        clean = "".join(ch for ch in destination if ord(ch) >= 32 and ord(ch) != 127).strip()[:160]
         if not clean:
             return TurnResolution(command="navigate", reply="Where would you like to navigate?")
         return TurnResolution(

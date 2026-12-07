@@ -46,6 +46,7 @@ from assistant.brain.llm_brain import (
     BrainProtocol,
     get_brain,
     resolve_model_language_support,
+    warm_up_ollama,
 )
 from assistant.config import Settings, is_loopback_host
 from assistant.core.engine import ASRProtocol, TTSProtocol
@@ -389,7 +390,7 @@ class LLMSettingsUpdate(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_transport(self) -> LLMSettingsUpdate:
-        if self.llm_provider in ("openai", "claude"):
+        if self.llm_provider in ("openai", "claude", "gemini"):
             parsed = urllib.parse.urlsplit(self.llm_base_url)
             host = (parsed.hostname or "").lower()
             ip_addr = _parse_ip_host(host)
@@ -421,38 +422,48 @@ def _format_env_value(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _read_env_lines(env_path: Path) -> list[str]:
+    if not env_path.exists():
+        return []
+    raw_text = env_path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    lines = raw_text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _extract_env_key(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in line:
+        return None
+    key, _sep, _val = line.partition("=")
+    return key.strip()
+
+
+def _merge_env_lines(lines: list[str], sanitized: dict[str, str]) -> str:
+    written_keys: set[str] = set()
+    new_lines: list[str] = []
+    for line in lines:
+        clean_key = _extract_env_key(line)
+        if clean_key is not None and clean_key in sanitized:
+            if clean_key not in written_keys:
+                new_lines.append(f"{clean_key}={_format_env_value(sanitized[clean_key])}")
+                written_keys.add(clean_key)
+            continue
+        new_lines.append(line)
+    for key, val in sanitized.items():
+        if key not in written_keys:
+            new_lines.append(f"{key}={_format_env_value(val)}")
+    return "\n".join(new_lines) + "\n"
+
+
 def _persist_env_updates(env_path: Path, updates: dict[str, str]) -> None:
     """Atomically update KEY=VALUE pairs in a .env file, deduplicating matching keys."""
     sanitized = {
         k: "".join(ch for ch in v if not _has_control_or_line_break(ch))
         for k, v in updates.items()
     }
-    if env_path.exists():
-        raw_text = env_path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        lines = raw_text.split("\n")
-        if lines and lines[-1] == "":
-            lines.pop()
-    else:
-        lines = []
-
-    written_keys: set[str] = set()
-    new_lines: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in line:
-            key, _sep, _val = line.partition("=")
-            clean_key = key.strip()
-            if clean_key in sanitized:
-                if clean_key not in written_keys:
-                    new_lines.append(f"{clean_key}={_format_env_value(sanitized[clean_key])}")
-                    written_keys.add(clean_key)
-                continue
-        new_lines.append(line)
-    for key, val in sanitized.items():
-        if key not in written_keys:
-            new_lines.append(f"{key}={_format_env_value(val)}")
-
-    content = "\n".join(new_lines) + "\n"
+    content = _merge_env_lines(_read_env_lines(env_path), sanitized)
     env_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".env.", suffix=".tmp", dir=str(env_path.parent))
     tmp_path = Path(tmp_name)
@@ -761,6 +772,8 @@ async def _handle_ws_stream_chunk(
         state.buffer.clear()
         return
     state.buffer.extend(chunk)
+    if not cfg.ws_partial_asr:
+        return
     buf_len = len(state.buffer)
     now = time.monotonic()
     if (
@@ -921,6 +934,58 @@ async def _authenticate_ws_first_frame(
     return True
 
 
+async def _authorize_ws_connection(websocket: WebSocket, cfg: Settings) -> bool:
+    if websocket.query_params.get("api_key") is not None:
+        with contextlib.suppress(Exception):
+            await websocket.close(code=4401)
+        return False
+    header_ok = _verify_ws_header_api_key(websocket, cfg.api_key)
+    await websocket.accept()
+    if not cfg.api_key or header_ok:
+        return True
+    if await _authenticate_ws_first_frame(websocket, cfg.api_key):
+        return True
+    with contextlib.suppress(Exception):
+        await websocket.close(code=4401)
+    return False
+
+
+async def _handle_ws_turn_message(
+    websocket: WebSocket,
+    msg: object,
+    state: _WsStreamState,
+    cfg: Settings,
+    get_asr_service: Callable[[], ASRProtocol],
+    get_tts_service: Callable[[], TTSProtocol],
+    get_router_service: Callable[[], ActionRouter],
+    log_buffer: deque[dict[str, str]],
+    log_lock: threading.Lock,
+    sem: asyncio.Semaphore,
+) -> None:
+    if not isinstance(msg, dict):
+        return
+    try:
+        await _dispatch_ws_message(
+            websocket,
+            msg,
+            state,
+            cfg,
+            get_asr_service,
+            get_tts_service,
+            get_router_service,
+            log_buffer,
+            log_lock,
+            sem,
+        )
+    except WebSocketDisconnect:
+        raise
+    except Exception as exc:
+        logger.exception("ws_turn_error", error=str(exc))
+        _append_server_log(log_buffer, log_lock, "ERROR", "ws_turn_error", str(exc)[:200])
+        with contextlib.suppress(Exception):
+            await websocket.send_json({"type": "error", "detail": "Failed to process voice turn"})
+
+
 async def _run_ws_session(
     websocket: WebSocket,
     cfg: Settings,
@@ -932,18 +997,8 @@ async def _run_ws_session(
     sem: asyncio.Semaphore,
 ) -> None:
     """Authenticate and loop over WebSocket voice turns until disconnect."""
-    if websocket.query_params.get("api_key") is not None:
-        with contextlib.suppress(Exception):
-            await websocket.close(code=4401)
+    if not await _authorize_ws_connection(websocket, cfg):
         return
-    header_ok = _verify_ws_header_api_key(websocket, cfg.api_key)
-    await websocket.accept()
-    if cfg.api_key and not header_ok:
-        authed = await _authenticate_ws_first_frame(websocket, cfg.api_key)
-        if not authed:
-            with contextlib.suppress(Exception):
-                await websocket.close(code=4401)
-            return
     _append_server_log(log_buffer, log_lock, "INFO", "ws_connected", "Mobile WebSocket opened")
     state = _WsStreamState()
     try:
@@ -956,31 +1011,18 @@ async def _run_ws_session(
                 with contextlib.suppress(Exception):
                     await websocket.send_json({"type": "error", "detail": "Invalid JSON message"})
                 continue
-            if isinstance(msg, dict):
-                try:
-                    await _dispatch_ws_message(
-                        websocket,
-                        msg,
-                        state,
-                        cfg,
-                        get_asr_service,
-                        get_tts_service,
-                        get_router_service,
-                        log_buffer,
-                        log_lock,
-                        sem,
-                    )
-                except WebSocketDisconnect:
-                    return
-                except Exception as exc:
-                    logger.exception("ws_turn_error", error=str(exc))
-                    _append_server_log(
-                        log_buffer, log_lock, "ERROR", "ws_turn_error", str(exc)[:200]
-                    )
-                    with contextlib.suppress(Exception):
-                        await websocket.send_json(
-                            {"type": "error", "detail": "Failed to process voice turn"}
-                        )
+            await _handle_ws_turn_message(
+                websocket,
+                msg,
+                state,
+                cfg,
+                get_asr_service,
+                get_tts_service,
+                get_router_service,
+                log_buffer,
+                log_lock,
+                sem,
+            )
     except WebSocketDisconnect:
         return
 
@@ -1570,8 +1612,13 @@ def _build_lifespan(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if preload:
             await asyncio.to_thread(container.get_asr)
-            await asyncio.to_thread(container.get_tts)
+            tts_svc = await asyncio.to_thread(container.get_tts)
+            warm_up = getattr(tts_svc, "warm_up", None)
+            if callable(warm_up):
+                await asyncio.to_thread(warm_up)
             container.get_router()
+            if container.cfg.llm_provider == "ollama":
+                asyncio.create_task(asyncio.to_thread(warm_up_ollama, container.cfg))
             logger.info("api_models_preloaded")
         try:
             yield

@@ -190,6 +190,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
   let connectPromise: Promise<void> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
 
+  const WS_TURN_IDLE_TIMEOUT_MS = 60000;
   let activeCallbacks: WsTurnCallbacks | undefined;
   let acc = emptyAccumulator();
   let turnResolve: ((value: TurnResponse) => void) | null = null;
@@ -209,6 +210,17 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
     const rej = turnReject;
     clearTurnWaiters();
     rej?.(err);
+  };
+
+  const refreshTurnTimeout = () => {
+    if (!turnReject) return;
+    if (turnTimeout) {
+      clearTimeout(turnTimeout);
+    }
+    turnTimeout = setTimeout(
+      () => failActiveTurn(new Error("WebSocket turn timed out")),
+      WS_TURN_IDLE_TIMEOUT_MS
+    );
   };
 
   const stopPing = () => {
@@ -307,6 +319,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
             return;
           }
         }
+        refreshTurnTimeout();
         processWsEvent(
           event.data,
           acc,
@@ -336,7 +349,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
       clearTurnWaiters();
       turnResolve = resolve;
       turnReject = reject;
-      turnTimeout = setTimeout(() => failActiveTurn(new Error("WebSocket turn timed out")), 30000);
+      refreshTurnTimeout();
     });
 
   return {

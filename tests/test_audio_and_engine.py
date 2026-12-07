@@ -326,3 +326,192 @@ def test_engine_skips_silent_turn_and_backs_off_on_errors(tmp_path: Path) -> Non
         eng_loop.run_forever()
     mock_sleep.assert_called_once()
     assert "Goodbye" in tts_err.spoken
+
+
+def test_engine_turn_outcome_empty_transcript_corrupt_wav_stop_and_audit(tmp_path: Path) -> None:
+    """Engine returns TurnOutcome, guards empty/corrupt audio, supports stop(), and logs audit."""
+    import threading
+
+    from assistant.nlu.matcher import Command
+    from assistant.storage.db import AssistantDB
+
+    class _Recorder:
+        def __init__(self, mode: str = "valid") -> None:
+            self.mode = mode
+
+        def record_until_silence(self, out_path: Path) -> Path:
+            if self.mode == "corrupt":
+                out_path.write_bytes(b"not-a-wav-file" * 10)
+                return out_path
+            with wave.open(str(out_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(_pcm_frame(1000))
+            return out_path
+
+    class _LangASR:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.seen_modes: list[str] = []
+
+        def transcribe_file(
+            self,
+            path: Path,
+            *,
+            language_mode: str = "auto",
+        ) -> tuple[str, str]:
+            _ = path
+            self.seen_modes.append(language_mode)
+            return self.text, "ta"
+
+    class _FailingTTS:
+        def synthesize_wav_bytes(self, text: str) -> bytes:
+            raise RuntimeError(f"TTS down for {text}")
+
+    class _WakeOnce:
+        def wait_for_wake(self) -> bool:
+            return True
+
+    class _Player:
+        def play_wav_bytes(self, wav_bytes: bytes) -> None:
+            _ = wav_bytes
+
+    # Invalid language_mode fails fast.
+    with pytest.raises(ValueError, match="Unsupported language_mode"):
+        Engine(
+            recorder=_Recorder(),
+            asr=_LangASR("hi"),
+            tts=_FailingTTS(),
+            matcher=CommandMatcher([]),
+            wake_detector=_WakeOnce(),  # type: ignore[arg-type]
+            language_mode="french",
+        )
+
+    # Corrupt WAV is rejected cleanly before ASR.
+    corrupt_wav = tmp_path / "bad.wav"
+    corrupt_wav.write_bytes(b"X" * 100)
+    assert Engine._wav_has_audio(corrupt_wav) is False
+    assert Engine._wav_has_audio(tmp_path / "missing.wav") is False
+
+    # Empty transcript uses localized thanglish fallback and avoids router.
+    spoken_empty: list[str] = []
+
+    class _CaptureTTS:
+        def synthesize_wav_bytes(self, text: str) -> bytes:
+            spoken_empty.append(text)
+            return b"RIFF"
+
+    eng_empty = Engine(
+        recorder=_Recorder(),
+        asr=_LangASR("   "),
+        tts=_CaptureTTS(),
+        matcher=CommandMatcher([]),
+        wake_detector=_WakeOnce(),  # type: ignore[arg-type]
+        player=_Player(),  # type: ignore[arg-type]
+        language_mode="thanglish",
+    )
+    empty_outcome = eng_empty.run_once()
+    assert empty_outcome is not None
+    assert empty_outcome.command == "empty"
+    assert spoken_empty == ["Sollunga", "Puriyala"]
+
+    # Classifier errors fall back to matcher, TTS failure still logs audit + outcome, stop() exits.
+    db = AssistantDB(":memory:")
+    asr_ok = _LangASR("hello")
+    stop_ev = threading.Event()
+    matcher = CommandMatcher(
+        [Command(name="greet", patterns=[], handler=lambda _t: "Hi there")]
+    )
+    # Use a simple pattern that matches "hello".
+    import re
+
+    matcher = CommandMatcher(
+        [Command(name="greet", patterns=(re.compile(r"hello"),), handler=lambda _t: "Hi there")]
+    )
+    eng = Engine(
+        recorder=_Recorder(),
+        asr=asr_ok,
+        tts=_FailingTTS(),
+        matcher=matcher,
+        wake_detector=_WakeOnce(),  # type: ignore[arg-type]
+        player=_Player(),  # type: ignore[arg-type]
+        classifier=lambda _t: (_ for _ in ()).throw(RuntimeError("classifier broke")),
+        db=db,
+        language_mode="english",
+        stop_event=stop_ev,
+    )
+    outcome = eng.run_once()
+    assert outcome is not None
+    assert outcome.command == "greet"
+    assert outcome.reply == "Hi there"
+    assert asr_ok.seen_modes == ["english"]
+    audits = db.list_audit_logs(category="turn")
+    assert len(audits) == 1
+    assert "cmd=greet" in audits[0]["detail"]
+
+    eng.stop()
+    assert eng.run_once() is None
+
+
+def test_kokoro_tts_pipeline_factory_truncation_gender_and_settings_validation() -> None:
+    """KokoroTTS resolves gender in synthesize(), caps length, and Settings validates safely."""
+    from assistant.config import Settings
+    from assistant.tts.kokoro_tts import resolve_voice_id
+
+    seen_calls: list[tuple[str, str]] = []
+
+    class _CustomPipeline:
+        sample_rate = 22050
+
+        def __call__(self, text: str, voice: str) -> list[tuple[str, str, np.ndarray]]:
+            seen_calls.append((text, voice))
+            return [("g", "p", np.ones(120, dtype=np.float32) * 0.2)]
+
+    with patch("assistant.tts.kokoro_tts.configure_cpu_threads"):
+        tts = KokoroTTS(
+            lang_code="b",
+            voice="bf_emma",
+            pipeline_factory=lambda _lang: _CustomPipeline(),
+        )
+        # Empty text returns empty array cleanly without calling pipeline.
+        empty_arr, sr0 = tts.synthesize("   ")
+        assert empty_arr.size == 0
+        assert sr0 == 22050
+        assert seen_calls == []
+
+        # Gender resolution works in synthesize() directly, and long text truncates cleanly.
+        long_text = "word " * 200
+        samples, sr = tts.synthesize(long_text, voice="male")
+        assert sr == 22050
+        assert samples.size == 120
+        assert seen_calls[0][1] == "bm_george"
+        assert len(seen_calls[0][0]) <= 600
+
+        # Cache hit + clear_cache + close work cleanly.
+        wav1 = tts.synthesize_wav_bytes("Hi")
+        wav2 = tts.synthesize_wav_bytes("Hi")
+        assert wav1 == wav2
+        tts.clear_cache()
+        tts.close()
+
+    assert resolve_voice_id("a", "female", "bf_emma") == "af_heart"
+    assert resolve_voice_id("x", "male", "custom_v") == "custom_v"
+
+    # Settings validation checks: dedup wake_words, opt-out name, CORS shape, api_allow_insecure.
+    s_dedup = Settings(_env_file=None, name="Jarvis", wake_words="jarvis,jarvis")
+    assert s_dedup.wake_words == ("jarvis",)
+
+    s_optout = Settings(
+        _env_file=None,
+        name="Jarvis",
+        wake_words="computer",
+        wake_words_include_name=False,
+    )
+    assert s_optout.wake_words == ("computer",)
+
+    with pytest.raises(ValueError, match="Invalid CORS origin"):
+        Settings(_env_file=None, cors_origins="htp://bad-origin")
+
+    with pytest.raises(ValueError, match="api_allow_insecure"):
+        Settings(_env_file=None, api_host="0.0.0.0", api_key=None, api_allow_insecure=True)

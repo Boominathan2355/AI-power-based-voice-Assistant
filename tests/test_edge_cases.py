@@ -278,3 +278,52 @@ def test_db_validation_wildcards_and_migration_version() -> None:
         assert [r["id"] for r in rems] == [r_utc["id"], r_ist["id"]]
     finally:
         db.close()
+
+
+def test_action_router_timer_for_x_for_y_remind_to_at_and_llm_expense_confirm() -> None:
+    """Verify 'timer for X for Y', 'remind me to X at Y', LLM expense confirm, and JSON guard."""
+    db = AssistantDB(":memory:")
+    try:
+        # 1) LLM large expense passes session_id, accepts 'yeah sure', and stores clean history.
+        llm_expense = json.dumps(
+            {
+                "action": "add_expense",
+                "amount": 75000,
+                "currency": "INR",
+                "category": "Shopping",
+                "description": "headphones",
+            }
+        )
+        router = ActionRouter(
+            _matcher(),
+            db=db,
+            brain=_SequencedBrain([llm_expense, '{"action":"add_todo","title":"truncated']),
+        )
+        ask = router.resolve("bought headphones costing twenty five thousand", session_id="room-a")
+        assert ask.command == "clarify"
+        confirmed = router.resolve("yeah sure", session_id="room-a")
+        assert confirmed.command == "add_expense"
+        assert confirmed.action is not None
+        mem = db.get_recent_memory("room-a", limit=4)
+        assert all("[actions:" not in text for _role, text in mem)
+
+        # 2) Truncated LLM JSON is not spoken verbatim.
+        trunc = router.resolve("add something", session_id="room-b")
+        assert trunc.command == "clarify"
+        assert '{"action"' not in trunc.reply
+
+        # 3) "set a timer for 5 minutes for pasta" and "remind me to call mom at 5pm".
+        timer_res = router.resolve("set a timer for 5 minutes for pasta", session_id="room-c")
+        assert timer_res.command == "set_timer"
+        assert timer_res.action == {"type": "set_timer", "seconds": 300, "label": "pasta"}
+
+        rem_res = router.resolve("remind me to call mom at 5pm", session_id="room-c")
+        assert rem_res.command == "add_reminder"
+        assert rem_res.action is not None
+        assert rem_res.action["title"] == "call mom"
+
+        # 4) "play a movie" does not misroute to music.
+        movie_res = router.resolve("play a movie", session_id="room-d")
+        assert movie_res.command != "play_music"
+    finally:
+        db.close()
