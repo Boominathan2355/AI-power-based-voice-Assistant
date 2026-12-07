@@ -128,5 +128,11 @@ export async function executeDeviceActions(
   actions: AssistantAction[],
   options?: ActionExecutionOptions
 ): Promise<void> {
-  await Promise.all(actions.map((act) => executeDeviceAction(act, options)));
+  for (const act of actions) {
+    try {
+      await executeDeviceAction(act, options);
+    } catch {
+      // Isolate individual action failures so subsequent actions and UI refresh still run
+    }
+  }
 }

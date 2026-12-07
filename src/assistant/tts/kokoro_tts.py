@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import os
+import threading
 import time
+from collections import OrderedDict
 from functools import lru_cache
 
 import numpy as np
@@ -45,6 +47,8 @@ def resolve_voice_id(lang_code: str, gender: str | None, default_voice: str) -> 
 class KokoroTTS:
     """CPU-only Kokoro KPipeline wrapper for single-sentence synthesis."""
 
+    _SHORT_CACHE_MAX = 64
+
     def __init__(
         self,
         lang_code: str = "a",
@@ -52,23 +56,34 @@ class KokoroTTS:
         voice: str = "af_heart",
     ) -> None:
         configure_cpu_threads(cpu_threads)
-        from kokoro import KPipeline
+        try:
+            from kokoro import KPipeline
+        except ImportError as exc:
+            raise RuntimeError(
+                "Kokoro TTS requires the 'kokoro' package (supported on Python 3.11–3.12)"
+            ) from exc
 
         self._lang_code = lang_code
         self._voice = voice
         self._pipeline = KPipeline(lang_code=lang_code, device="cpu")
-        self._cached_short_wav = lru_cache(maxsize=64)(self._render_wav_bytes)
+        self._synth_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._short_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
 
     def synthesize(self, text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
         """Synthesize a short phrase to (float32_samples, sample_rate)."""
         t0 = time.perf_counter()
         active_voice = voice or self._voice
         chunks: list[np.ndarray] = []
-        for _graphemes, _phonemes, audio in self._pipeline(text, voice=active_voice):
-            if audio is None:
-                continue
-            arr = audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio)
-            chunks.append(arr.astype(np.float32))
+        with self._synth_lock:
+            for _graphemes, _phonemes, audio in self._pipeline(text, voice=active_voice):
+                if audio is None:
+                    continue
+                if hasattr(audio, "detach"):
+                    arr = audio.detach().cpu().numpy()
+                else:
+                    arr = np.asarray(audio)
+                chunks.append(arr.astype(np.float32))
 
         samples = (
             np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
@@ -95,9 +110,25 @@ class KokoroTTS:
         clean = text.strip()
         if not clean:
             return b""
-        resolved = resolve_voice_id(self._lang_code, voice, self._voice) if voice in ("male", "female") else (voice or self._voice)
+        if voice and voice.strip().lower() in ("male", "female"):
+            resolved = resolve_voice_id(self._lang_code, voice, self._voice)
+        else:
+            resolved = voice or self._voice
         if len(clean) <= 120:
-            return self._cached_short_wav(clean, resolved)
+            cache_key = (clean, resolved)
+            with self._cache_lock:
+                cached = self._short_cache.get(cache_key)
+                if cached is not None:
+                    self._short_cache.move_to_end(cache_key)
+                    return cached
+            rendered = self._render_wav_bytes(clean, resolved)
+            if rendered:
+                with self._cache_lock:
+                    self._short_cache[cache_key] = rendered
+                    self._short_cache.move_to_end(cache_key)
+                    while len(self._short_cache) > self._SHORT_CACHE_MAX:
+                        self._short_cache.popitem(last=False)
+            return rendered
         return self._render_wav_bytes(clean, resolved)
 
 

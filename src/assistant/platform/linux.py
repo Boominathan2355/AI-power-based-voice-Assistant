@@ -32,7 +32,7 @@ class LinuxAudioPlayer:
                 with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
                     tmp.write(wav_bytes)
                     tmp.flush()
-                    subprocess.run([exe, tmp.name], check=True)
+                    subprocess.run([exe, tmp.name], check=True, timeout=30)
                 return
             except Exception as exc:
                 logger.warning("linux_audio_cli_failed", binary=binary, error=str(exc))
@@ -50,8 +50,10 @@ class LinuxAppLauncher:
     }
 
     def launch(self, app_key: str) -> bool:
-        """Launch the first available executable for app_key."""
-        candidates = self._APP_CANDIDATES.get(app_key, (app_key,))
+        """Launch the first available executable for an allowlisted app_key."""
+        candidates = self._APP_CANDIDATES.get(app_key)
+        if candidates is None:
+            return False
         for binary in candidates:
             exe = shutil.which(binary)
             if exe is None:

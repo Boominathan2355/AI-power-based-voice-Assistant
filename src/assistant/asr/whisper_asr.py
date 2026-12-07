@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -31,6 +32,7 @@ class WhisperASR:
         self._model_size = model_size
         self._beam_size = beam_size
         self._cpu_threads = cpu_threads
+        self._infer_lock = threading.Lock()
         self._model = WhisperModel(
             model_size,
             device="cpu",
@@ -61,6 +63,7 @@ class WhisperASR:
             ],
             capture_output=True,
             check=True,
+            timeout=30,
         )
         return np.frombuffer(proc.stdout, dtype=np.int16)
 
@@ -85,20 +88,23 @@ class WhisperASR:
         t0 = time.perf_counter()
         lang_arg, prompt_arg = self._whisper_language_args(language_mode)
         try:
-            segments, info = self._model.transcribe(
-                str(path),
-                language=lang_arg,
-                initial_prompt=prompt_arg,
-                beam_size=self._beam_size,
-                vad_filter=True,
-                condition_on_previous_text=False,
-            )
-        except TypeError as exc:
-            if "metadata_errors" not in str(exc):
+            with self._infer_lock:
+                segments, info = self._model.transcribe(
+                    str(path),
+                    language=lang_arg,
+                    initial_prompt=prompt_arg,
+                    beam_size=self._beam_size,
+                    vad_filter=True,
+                    condition_on_previous_text=False,
+                )
+                text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        except Exception as exc:
+            if isinstance(exc, TypeError) and "metadata_errors" not in str(exc):
+                raise
+            if shutil.which("ffmpeg") is None:
                 raise
             samples = self._decode_with_ffmpeg(path)
             return self.transcribe_array(samples, TARGET_SAMPLE_RATE, language_mode=language_mode)
-        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         detected = info.language if info.language in ALLOWED_LANGUAGES else "en"
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         logger.debug(
@@ -119,16 +125,19 @@ class WhisperASR:
         """Transcribe a 1D numpy audio array and return (text, detected_language)."""
         t0 = time.perf_counter()
         samples = self._prepare_audio(audio, sample_rate)
+        if samples.size == 0:
+            return "", "en"
         lang_arg, prompt_arg = self._whisper_language_args(language_mode)
-        segments, info = self._model.transcribe(
-            samples,
-            language=lang_arg,
-            initial_prompt=prompt_arg,
-            beam_size=self._beam_size,
-            vad_filter=True,
-            condition_on_previous_text=False,
-        )
-        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        with self._infer_lock:
+            segments, info = self._model.transcribe(
+                samples,
+                language=lang_arg,
+                initial_prompt=prompt_arg,
+                beam_size=self._beam_size,
+                vad_filter=True,
+                condition_on_previous_text=False,
+            )
+            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         detected = info.language if info.language in ALLOWED_LANGUAGES else "en"
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         logger.debug(
@@ -141,6 +150,8 @@ class WhisperASR:
 
     @staticmethod
     def _prepare_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
+        if audio.size == 0 or sample_rate <= 0:
+            return np.zeros(0, dtype=np.float32)
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         if audio.dtype == np.int16:
@@ -148,11 +159,19 @@ class WhisperASR:
         else:
             samples = audio.astype(np.float32)
         if sample_rate != TARGET_SAMPLE_RATE and samples.size > 0:
-            duration = samples.size / float(sample_rate)
-            target_len = max(1, int(round(duration * TARGET_SAMPLE_RATE)))
-            old_idx = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
-            new_idx = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
-            samples = np.interp(new_idx, old_idx, samples).astype(np.float32)
+            # Simple anti-alias pre-averaging when downsampling >= 2x before linear interpolation
+            if sample_rate >= TARGET_SAMPLE_RATE * 2:
+                factor = sample_rate // TARGET_SAMPLE_RATE
+                trimmed = (samples.size // factor) * factor
+                if trimmed > 0:
+                    samples = samples[:trimmed].reshape(-1, factor).mean(axis=1)
+                    sample_rate = sample_rate // factor
+            if sample_rate != TARGET_SAMPLE_RATE and samples.size > 0:
+                duration = samples.size / float(sample_rate)
+                target_len = max(1, int(round(duration * TARGET_SAMPLE_RATE)))
+                old_idx = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
+                new_idx = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+                samples = np.interp(new_idx, old_idx, samples).astype(np.float32)
         return samples
 
 

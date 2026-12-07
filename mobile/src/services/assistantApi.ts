@@ -1,8 +1,12 @@
 import type {
+  AuditCategory,
+  AuditResponse,
   ContactItem,
   CreationItem,
   ExpenseItem,
   HealthResponse,
+  LlmSettings,
+  LlmSettingsUpdate,
   LogEntry,
   ReminderItem,
   TodoItem,
@@ -26,7 +30,7 @@ function buildAuthHeaders(apiKey: string): Record<string, string> {
 
 function formatHttpError(status: number, rawBody: string): string {
   if (status === 502 || status === 503 || status === 504) {
-    return `Server unreachable (HTTP ${status}). Make sure assistant-api is running on port 8080.`;
+    return `Server unreachable (HTTP ${status}). Make sure assistant-api is running on port 8000.`;
   }
   if (status === 401) {
     return "Invalid or missing API key (HTTP 401). Check Settings.";
@@ -34,6 +38,22 @@ function formatHttpError(status: number, rawBody: string): string {
   const trimmed = rawBody.trim();
   if (!trimmed || trimmed.startsWith("<")) {
     return `Server error (HTTP ${status})`;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      detail?: string | Array<{ loc?: Array<string | number>; msg?: string }>;
+    };
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+      return `${parsed.detail.trim()} (HTTP ${status})`;
+    }
+    if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
+      const first = parsed.detail[0];
+      const field = Array.isArray(first.loc) ? String(first.loc[first.loc.length - 1] ?? "") : "";
+      const msg = typeof first.msg === "string" ? first.msg : trimmed;
+      return field ? `${field}: ${msg} (HTTP ${status})` : `${msg} (HTTP ${status})`;
+    }
+  } catch {
+    // Non-JSON response body
   }
   return `Server error (${status}): ${trimmed.slice(0, 160)}`;
 }
@@ -54,6 +74,15 @@ async function apiJson<T>(
   }
 
   const controller = new AbortController();
+  const externalSignal = init?.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
     const response = await fetch(`${baseUrl}${path}`, {
@@ -68,6 +97,9 @@ async function apiJson<T>(
     return (await response.json()) as T;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
@@ -276,6 +308,19 @@ export function fetchServerLogs(serverUrl: string, apiKey: string): Promise<LogE
   return apiJson<LogEntry[]>(serverUrl, apiKey, "/api/v1/logs");
 }
 
+export function fetchAuditLogs(
+  serverUrl: string,
+  apiKey: string,
+  category: AuditCategory = "all",
+  limit = 100
+): Promise<AuditResponse> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (category && category !== "all") {
+    params.set("category", category);
+  }
+  return apiJson<AuditResponse>(serverUrl, apiKey, `/api/v1/audit?${params.toString()}`);
+}
+
 export function clearSessionMemory(
   serverUrl: string,
   apiKey: string,
@@ -286,5 +331,34 @@ export function clearSessionMemory(
     apiKey,
     `/api/v1/memory/${encodeURIComponent(sessionId)}`,
     { method: "DELETE" }
+  );
+}
+
+export function fetchLlmSettings(
+  serverUrl: string,
+  apiKey: string,
+  signal?: AbortSignal
+): Promise<LlmSettings> {
+  return apiJson<LlmSettings>(
+    serverUrl,
+    apiKey,
+    "/api/v1/settings/llm",
+    signal ? { signal } : undefined
+  );
+}
+
+export function updateLlmSettings(
+  serverUrl: string,
+  apiKey: string,
+  payload: LlmSettingsUpdate
+): Promise<LlmSettings> {
+  return apiJson<LlmSettings>(
+    serverUrl,
+    apiKey,
+    "/api/v1/settings/llm",
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
   );
 }

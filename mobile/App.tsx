@@ -31,9 +31,11 @@ import {
   deleteExpense,
   deleteReminder,
   deleteTodo,
+  fetchAuditLogs,
   fetchContacts,
   fetchCreations,
   fetchExpenses,
+  fetchLlmSettings,
   fetchReminders,
   fetchServerLogs,
   fetchTodos,
@@ -41,6 +43,7 @@ import {
   sendVoiceTurn,
   toggleReminder,
   toggleTodo,
+  updateLlmSettings,
   upsertContact,
 } from "./src/services/assistantApi";
 import {
@@ -71,23 +74,59 @@ import {
   saveSettings,
 } from "./src/storage/settingsStorage";
 import { styles } from "./src/styles";
-import type {
-  ContactItem,
-  ConversationEntry,
-  CreationItem,
-  ExpenseItem,
-  LogEntry,
-  ReminderItem,
-  ServerSettings,
-  TodoItem,
-  VoiceGender,
+import {
+  ALLOWED_LANGUAGE_MODES,
+  type AuditCategory,
+  type AuditLogItem,
+  type AuditSummary,
+  type ContactItem,
+  type ConversationEntry,
+  type CreationItem,
+  type ExpenseItem,
+  type LanguageMode,
+  type LlmProvider,
+  type LlmSettings,
+  type LlmSettingsUpdate,
+  type LogEntry,
+  type ReminderItem,
+  type ServerSettings,
+  type TodoItem,
+  type VoiceGender,
 } from "./src/types";
 
 const SESSION_ID = "mobile-default";
 const MAX_APP_LOGS = 120;
+const MAX_HISTORY_ENTRIES = 50;
 const HEALTH_CHECK_INTERVAL_MS = 25 * 60 * 1000;
 const CHUNK_INTERVAL_MS = 150;
 const SILENCE_VAD_MS = 500;
+const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434";
+const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
+const CLAUDE_DEFAULT_BASE_URL = "https://api.anthropic.com";
+const DEFAULT_PROVIDER_MODELS: Record<LlmProvider, string> = {
+  none: "qwen2.5:3b",
+  ollama: "qwen2.5:3b",
+  gemini: "gemini-2.0-flash",
+  openai: "gpt-4o-mini",
+  claude: "claude-3-5-haiku-latest",
+};
+const DEFAULT_LLM_SETTINGS: LlmSettings = {
+  llm_provider: "ollama",
+  llm_model: DEFAULT_PROVIDER_MODELS.ollama,
+  has_llm_api_key: false,
+  llm_base_url: OLLAMA_DEFAULT_BASE_URL,
+  llm_timeout_s: 15,
+  llm_max_tokens: 256,
+  llm_memory_turns: 8,
+};
+
+function normalizeComparableUrl(url: string): string {
+  let cleaned = url.trim().toLowerCase();
+  while (cleaned.endsWith("/")) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  return cleaned;
+}
 
 function getStatusLabel(connected: boolean | null): string {
   if (connected === true) return "ONLINE";
@@ -103,7 +142,11 @@ function getStatusPillStyle(connected: boolean | null) {
 
 function isConfiguredServerUrl(url: string): boolean {
   const trimmed = url.trim();
-  return Boolean(trimmed) && trimmed !== DEFAULT_SERVER_PLACEHOLDER;
+  return (
+    Boolean(trimmed) &&
+    trimmed !== DEFAULT_SERVER_PLACEHOLDER &&
+    !trimmed.includes("YOUR_INTABOX_IP")
+  );
 }
 
 function resolveActionsList(result: {
@@ -141,8 +184,27 @@ export default function App() {
   const [draftVoiceGender, setDraftVoiceGender] = useState<VoiceGender>(
     DEFAULT_SETTINGS.voiceGender
   );
+  const [draftLanguageMode, setDraftLanguageMode] = useState<LanguageMode>(
+    DEFAULT_SETTINGS.languageMode
+  );
+  const [supportedLanguages, setSupportedLanguages] = useState<readonly LanguageMode[]>(
+    ALLOWED_LANGUAGE_MODES
+  );
+  const [languageNote, setLanguageNote] = useState<string | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [clearingMemory, setClearingMemory] = useState(false);
+  const [loadingLlmSettings, setLoadingLlmSettings] = useState(false);
+  const [llmSynced, setLlmSynced] = useState(false);
+  const [hasServerLlmKey, setHasServerLlmKey] = useState(false);
+  const [draftClearLlmKey, setDraftClearLlmKey] = useState(false);
+  const [draftLlmProvider, setDraftLlmProvider] = useState<LlmProvider>("ollama");
+  const [draftLlmModel, setDraftLlmModel] = useState(DEFAULT_PROVIDER_MODELS.ollama);
+  const [draftLlmApiKey, setDraftLlmApiKey] = useState("");
+  const [draftLlmBaseUrl, setDraftLlmBaseUrl] = useState(OLLAMA_DEFAULT_BASE_URL);
+  const [draftLlmTimeoutS, setDraftLlmTimeoutS] = useState("15");
+  const [draftLlmMaxTokens, setDraftLlmMaxTokens] = useState("256");
+  const [draftLlmMemoryTurns, setDraftLlmMemoryTurns] = useState("8");
+  const [llmDirty, setLlmDirty] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [organizerBusy, setOrganizerBusy] = useState(false);
 
@@ -174,8 +236,19 @@ export default function App() {
   const [appLogs, setAppLogs] = useState<LogEntry[]>([]);
   const [serverLogs, setServerLogs] = useState<LogEntry[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [auditItems, setAuditItems] = useState<AuditLogItem[]>([]);
+  const [auditSummary, setAuditSummary] = useState<AuditSummary>({
+    total: 0,
+    ok: 0,
+    warn: 0,
+    error: 0,
+    by_category: {},
+  });
+  const [auditCategory, setAuditCategory] = useState<AuditCategory>("all");
+  const [loadingAudit, setLoadingAudit] = useState(false);
   const [activeTimer, setActiveTimer] = useState<{
     remaining: number;
+    endAtMs: number;
     label: string;
     notificationId?: string | null;
   } | null>(null);
@@ -185,13 +258,21 @@ export default function App() {
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wsClientRef = useRef<PersistentWsClient | null>(null);
   const activeAudioQueueRef = useRef<AudioChunkQueue | null>(null);
+  const activeCallbacksRef = useRef<WsTurnCallbacks | null>(null);
   const streamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const streamStartPromiseRef = useRef<Promise<boolean> | null>(null);
+  const chunkReadPromiseRef = useRef<Promise<void> | null>(null);
+  const streamCancelledRef = useRef(false);
   const streamOffsetRef = useRef<number>(0);
+  const turnTokenRef = useRef<number>(0);
   const autoLoopRef = useRef(false);
   const speechDetectedRef = useRef(false);
   const silenceSinceRef = useRef<number | null>(null);
   const autoStoppingRef = useRef(false);
   const lastHealthCheckRef = useRef<number>(0);
+  const lastSyncedLlmRef = useRef<LlmSettings | null>(null);
+  const syncRequestIdRef = useRef<number>(0);
+  const llmSyncAbortRef = useRef<AbortController | null>(null);
   const hasActiveTimer = activeTimer !== null;
 
   function addAppLog(level: "info" | "warn" | "error", event: string, detail: string): void {
@@ -225,10 +306,14 @@ export default function App() {
       setDraftUrl(saved.serverUrl);
       setDraftKey(saved.apiKey);
       setDraftVoiceGender(saved.voiceGender);
+      setDraftLanguageMode(saved.languageMode);
       if (isConfiguredServerUrl(saved.serverUrl)) {
         const ok = await refreshHealth(saved.serverUrl);
         if (ok) {
-          await refreshOrganizerData(saved.serverUrl, saved.apiKey);
+          await Promise.all([
+            refreshOrganizerData(saved.serverUrl, saved.apiKey),
+            syncLlmFromServer(saved.serverUrl, saved.apiKey, { surfaceAuthBanner: true }),
+          ]);
         }
       }
     })();
@@ -282,11 +367,12 @@ export default function App() {
     const id = setInterval(() => {
       setActiveTimer((prev) => {
         if (!prev) return null;
-        if (prev.remaining <= 1) {
+        const left = Math.max(0, Math.ceil((prev.endAtMs - Date.now()) / 1000));
+        if (left <= 0) {
           Alert.alert("Timer Done", `${prev.label} finished!`);
           return null;
         }
-        return { ...prev, remaining: prev.remaining - 1 };
+        return { ...prev, remaining: left };
       });
     }, 1000);
     return () => clearInterval(id);
@@ -298,6 +384,12 @@ export default function App() {
       const health = await checkHealth(url);
       setConnected(true);
       setErrorMsg(null);
+      if (health.allowed_languages && health.allowed_languages.length > 0) {
+        setSupportedLanguages(health.allowed_languages);
+      }
+      if (health.language_note) {
+        setLanguageNote(health.language_note);
+      }
       addAppLog("info", "health_ok", `${url} (${health.assistant_name ?? "ready"})`);
       return true;
     } catch (err) {
@@ -343,27 +435,306 @@ export default function App() {
     }
   }
 
-  async function handleSaveSettings(): Promise<void> {
-    setSavingSettings(true);
+  async function refreshAuditLogs(
+    url: string,
+    key: string,
+    category: AuditCategory = auditCategory
+  ): Promise<void> {
+    setLoadingAudit(true);
+    try {
+      const res = await fetchAuditLogs(url, key, category, 120);
+      setAuditItems(res.items);
+      setAuditSummary(res.summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to fetch audit trail";
+      addAppLog("error", "audit_fetch_error", msg);
+      setErrorMsg(msg);
+    } finally {
+      setLoadingAudit(false);
+    }
+  }
+
+  function applyRemoteLlmSettings(remote: LlmSettings): void {
+    lastSyncedLlmRef.current = remote;
+    setHasServerLlmKey(remote.has_llm_api_key);
+    setDraftLlmProvider(remote.llm_provider);
+    setDraftLlmModel(remote.llm_model);
+    setDraftLlmApiKey("");
+    setDraftClearLlmKey(false);
+    setDraftLlmBaseUrl(remote.llm_base_url);
+    setDraftLlmTimeoutS(String(remote.llm_timeout_s));
+    setDraftLlmMaxTokens(String(remote.llm_max_tokens));
+    setDraftLlmMemoryTurns(String(remote.llm_memory_turns));
+    if (remote.supported_languages && remote.supported_languages.length > 0) {
+      const langs = remote.supported_languages;
+      setSupportedLanguages(langs);
+      setDraftLanguageMode((prev) => (langs.includes(prev) ? prev : langs[0]));
+      setSettings((prev) =>
+        langs.includes(prev.languageMode) ? prev : { ...prev, languageMode: langs[0] }
+      );
+    }
+    if (remote.language_note) {
+      setLanguageNote(remote.language_note);
+    }
+    setLlmSynced(true);
+    setLlmDirty(false);
+  }
+
+  function restoreLlmDraftsFromSnapshot(): void {
+    const snap = lastSyncedLlmRef.current;
+    if (snap) {
+      applyRemoteLlmSettings(snap);
+      return;
+    }
+    setHasServerLlmKey(false);
+    setDraftLlmProvider(DEFAULT_LLM_SETTINGS.llm_provider);
+    setDraftLlmModel(DEFAULT_LLM_SETTINGS.llm_model);
+    setDraftLlmApiKey("");
+    setDraftClearLlmKey(false);
+    setDraftLlmBaseUrl(DEFAULT_LLM_SETTINGS.llm_base_url);
+    setDraftLlmTimeoutS(String(DEFAULT_LLM_SETTINGS.llm_timeout_s));
+    setDraftLlmMaxTokens(String(DEFAULT_LLM_SETTINGS.llm_max_tokens));
+    setDraftLlmMemoryTurns(String(DEFAULT_LLM_SETTINGS.llm_memory_turns));
+    setLlmSynced(false);
+    setLlmDirty(false);
+  }
+
+  function cancelPendingLlmSync(): void {
+    syncRequestIdRef.current += 1;
+    llmSyncAbortRef.current?.abort();
+    llmSyncAbortRef.current = null;
+    setLoadingLlmSettings(false);
+  }
+
+  async function syncLlmFromServer(
+    url: string,
+    key: string,
+    opts?: { showErrorsInModal?: boolean; surfaceAuthBanner?: boolean }
+  ): Promise<boolean> {
+    if (!isConfiguredServerUrl(url)) {
+      return false;
+    }
+    const reqId = ++syncRequestIdRef.current;
+    llmSyncAbortRef.current?.abort();
+    const controller = new AbortController();
+    llmSyncAbortRef.current = controller;
+    setLoadingLlmSettings(true);
+    try {
+      const remote = await fetchLlmSettings(url, key, controller.signal);
+      if (reqId !== syncRequestIdRef.current) {
+        return false;
+      }
+      applyRemoteLlmSettings(remote);
+      return true;
+    } catch (err) {
+      if (reqId !== syncRequestIdRef.current) {
+        return false;
+      }
+      if (err instanceof Error && err.name === "AbortError") {
+        return false;
+      }
+      setLlmSynced(false);
+      const msg = err instanceof Error ? err.message : "Failed to load LLM settings";
+      if (opts?.showErrorsInModal) {
+        setModalError(msg);
+      }
+      if (opts?.surfaceAuthBanner && msg.includes("401")) {
+        setErrorMsg(msg);
+      }
+      return false;
+    } finally {
+      if (reqId === syncRequestIdRef.current) {
+        llmSyncAbortRef.current = null;
+        setLoadingLlmSettings(false);
+      }
+    }
+  }
+
+  function handleOpenSettings(): void {
+    setDraftName(settings.assistantName);
+    setDraftUrl(settings.serverUrl);
+    setDraftKey(settings.apiKey);
+    setDraftVoiceGender(settings.voiceGender);
+    setDraftLanguageMode(settings.languageMode);
+    restoreLlmDraftsFromSnapshot();
     setModalError(null);
+    setSettingsOpen(true);
+    if (isConfiguredServerUrl(settings.serverUrl)) {
+      void syncLlmFromServer(settings.serverUrl, settings.apiKey, { showErrorsInModal: true });
+    }
+  }
+
+  function handleChangeDraftUrl(val: string): void {
+    setDraftUrl(val);
+    cancelPendingLlmSync();
+    setLlmSynced(false);
+    setHasServerLlmKey(false);
+    setDraftClearLlmKey(false);
+    setLlmDirty(false);
+  }
+
+  function handleChangeDraftKey(val: string): void {
+    setDraftKey(val);
+    cancelPendingLlmSync();
+    setLlmSynced(false);
+    setHasServerLlmKey(false);
+  }
+
+  function handleChangeLlmProvider(nextProvider: LlmProvider): void {
+    const prevProvider = draftLlmProvider;
+    setDraftLlmProvider(nextProvider);
+    setLlmDirty(true);
+
+    const currentUrl = draftLlmBaseUrl.trim();
+    const isDefaultUrl =
+      !currentUrl ||
+      currentUrl === OLLAMA_DEFAULT_BASE_URL ||
+      currentUrl === OPENAI_DEFAULT_BASE_URL ||
+      currentUrl === CLAUDE_DEFAULT_BASE_URL;
+    if (nextProvider === "openai" && isDefaultUrl) {
+      setDraftLlmBaseUrl(OPENAI_DEFAULT_BASE_URL);
+    } else if (nextProvider === "claude" && isDefaultUrl) {
+      setDraftLlmBaseUrl(CLAUDE_DEFAULT_BASE_URL);
+    } else if (nextProvider === "ollama" && isDefaultUrl) {
+      setDraftLlmBaseUrl(OLLAMA_DEFAULT_BASE_URL);
+    }
+
+    const currentModel = draftLlmModel.trim();
+    if (!currentModel || currentModel === DEFAULT_PROVIDER_MODELS[prevProvider]) {
+      setDraftLlmModel(DEFAULT_PROVIDER_MODELS[nextProvider]);
+    }
+  }
+
+  function buildValidatedLlmPayload(): { payload?: LlmSettingsUpdate; error?: string } {
+    const model = draftLlmModel.trim();
+    if (!model) {
+      return { error: "LLM model cannot be empty." };
+    }
+    const baseUrl = draftLlmBaseUrl.trim();
+    if (!/^https?:\/\/\S+$/i.test(baseUrl)) {
+      return { error: "LLM Base URL must be a valid http:// or https:// URL without spaces." };
+    }
+
+    const timeoutRaw = draftLlmTimeoutS.trim();
+    const timeoutS = Number(timeoutRaw);
+    if (!timeoutRaw || !Number.isFinite(timeoutS) || timeoutS < 1 || timeoutS > 120) {
+      return { error: "LLM timeout must be between 1 and 120 seconds." };
+    }
+
+    const maxTokensRaw = draftLlmMaxTokens.trim();
+    if (!/^\d+$/.test(maxTokensRaw)) {
+      return { error: "Max tokens must be a whole number from 16 to 2048." };
+    }
+    const maxTokens = Number(maxTokensRaw);
+    if (maxTokens < 16 || maxTokens > 2048) {
+      return { error: "Max tokens must be a whole number from 16 to 2048." };
+    }
+
+    const memoryTurnsRaw = draftLlmMemoryTurns.trim();
+    if (!/^\d+$/.test(memoryTurnsRaw)) {
+      return { error: "Memory turns must be a whole number from 0 to 30." };
+    }
+    const memoryTurns = Number(memoryTurnsRaw);
+    if (memoryTurns < 0 || memoryTurns > 30) {
+      return { error: "Memory turns must be a whole number from 0 to 30." };
+    }
+
+    const enteredKey = draftLlmApiKey.trim();
+    const needsKey =
+      draftLlmProvider === "gemini" ||
+      draftLlmProvider === "openai" ||
+      draftLlmProvider === "claude";
+    const serverRetainsKey = llmSynced && hasServerLlmKey && !draftClearLlmKey;
+    if (needsKey && llmSynced && !enteredKey && !serverRetainsKey) {
+      return { error: `LLM provider '${draftLlmProvider}' requires an API key.` };
+    }
+
+    const snap = lastSyncedLlmRef.current;
+    if (llmSynced && hasServerLlmKey && !enteredKey && !draftClearLlmKey && snap) {
+      const providerChanged = draftLlmProvider !== snap.llm_provider;
+      const urlChanged =
+        normalizeComparableUrl(baseUrl) !== normalizeComparableUrl(snap.llm_base_url);
+      if (providerChanged || urlChanged) {
+        return {
+          error: "Re-enter LLM API key or tap Clear when changing provider or base URL.",
+        };
+      }
+    }
+
+    return {
+      payload: {
+        llm_provider: draftLlmProvider,
+        llm_model: model,
+        llm_api_key: enteredKey || null,
+        clear_llm_api_key: draftClearLlmKey && !enteredKey,
+        llm_base_url: baseUrl,
+        llm_timeout_s: timeoutS,
+        llm_max_tokens: maxTokens,
+        llm_memory_turns: memoryTurns,
+      },
+    };
+  }
+
+  async function handleSaveSettings(): Promise<void> {
+    setModalError(null);
+    cancelPendingLlmSync();
+    const rawUrl = draftUrl.trim() || DEFAULT_SETTINGS.serverUrl;
+    if (rawUrl !== DEFAULT_SERVER_PLACEHOLDER && !/^https?:\/\/\S+$/i.test(rawUrl)) {
+      setModalError("Backend Server URL must start with http:// or https:// without spaces.");
+      return;
+    }
+
+    let llmPayload: LlmSettingsUpdate | undefined;
+    if (llmDirty) {
+      const validated = buildValidatedLlmPayload();
+      if (validated.error || !validated.payload) {
+        setModalError(validated.error ?? "Invalid LLM settings.");
+        return;
+      }
+      llmPayload = validated.payload;
+    }
+
+    setSavingSettings(true);
     try {
       const next: ServerSettings = {
         assistantName: draftName.trim() || DEFAULT_ASSISTANT_NAME,
-        serverUrl: draftUrl.trim() || DEFAULT_SETTINGS.serverUrl,
+        serverUrl: rawUrl,
         apiKey: draftKey.trim(),
-        languageMode: "auto",
+        languageMode: supportedLanguages.includes(draftLanguageMode)
+          ? draftLanguageMode
+          : supportedLanguages[0] ?? "auto",
         voiceGender: draftVoiceGender,
       };
+      const ok = await refreshHealth(next.serverUrl);
+      if (!ok) {
+        setModalError(`Cannot connect to ${next.serverUrl}. Check URL and server status.`);
+        return;
+      }
+
+      if (llmPayload) {
+        try {
+          const updated = await updateLlmSettings(next.serverUrl, next.apiKey, llmPayload);
+          applyRemoteLlmSettings(updated);
+        } catch (err) {
+          setModalError(
+            err instanceof Error ? err.message : "Failed to update LLM settings on server"
+          );
+          return;
+        }
+      } else if (isConfiguredServerUrl(next.serverUrl)) {
+        const synced = await syncLlmFromServer(next.serverUrl, next.apiKey, {
+          showErrorsInModal: true,
+        });
+        if (!synced) {
+          return;
+        }
+      }
+
       await saveSettings(next);
       setSettings(next);
-      const ok = await refreshHealth(next.serverUrl);
-      if (ok) {
-        await refreshOrganizerData(next.serverUrl, next.apiKey);
-        setSettingsOpen(false);
-        showFeedback("Link established & settings saved");
-      } else {
-        setModalError("Saved, but server is unreachable (HTTP 502 / offline).");
-      }
+      await refreshOrganizerData(next.serverUrl, next.apiKey);
+      setSettingsOpen(false);
+      showFeedback("Link established & settings saved");
     } finally {
       setSavingSettings(false);
     }
@@ -397,9 +768,10 @@ export default function App() {
       reply: result.reply,
       action: result.action,
       audioBase64: result.audio_base64,
+      audioChunks: result.audio_chunks,
       createdAt: new Date().toLocaleTimeString(),
     };
-    setHistory((prev) => [entry, ...prev]);
+    setHistory((prev) => [entry, ...prev].slice(0, MAX_HISTORY_ENTRIES));
     addAppLog(
       "info",
       "turn_result",
@@ -422,8 +794,15 @@ export default function App() {
         serverUrl: settings.serverUrl,
         apiKey: settings.apiKey,
         onSetTimer: (seconds, label) => {
+          const endAtMs = Date.now() + seconds * 1000;
+          setActiveTimer((prev) => {
+            if (prev?.notificationId) {
+              void cancelScheduledNotification(prev.notificationId);
+            }
+            return { remaining: seconds, endAtMs, label, notificationId: null };
+          });
           void scheduleTimerNotification(label, seconds).then((notificationId) => {
-            setActiveTimer({ remaining: seconds, label, notificationId });
+            setActiveTimer((prev) => (prev ? { ...prev, notificationId } : null));
           });
         },
       });
@@ -432,6 +811,7 @@ export default function App() {
   }
 
   function stopChunkStreaming(): void {
+    streamCancelledRef.current = true;
     if (streamTimerRef.current) {
       clearInterval(streamTimerRef.current);
       streamTimerRef.current = null;
@@ -463,40 +843,58 @@ export default function App() {
     callbacks: WsTurnCallbacks
   ): void {
     if (Platform.OS !== "android" || !wsClientRef.current) return;
+    const client = wsClientRef.current;
+    if (!client.isConnected()) return;
     const recUri = recording.getURI();
     if (!recUri) return;
 
-    const client = wsClientRef.current;
     streamOffsetRef.current = 0;
     setStreamBytesSent(0);
 
-    void client
-      .startStream({
-        filename: "stream.aac",
-        sessionId: SESSION_ID,
-        languageMode: "auto",
-        voiceGender: settings.voiceGender,
-        callbacks,
-      })
-      .then(() => setWsConnected(true))
-      .catch(() => setWsConnected(false));
-
-    let reading = false;
-    streamTimerRef.current = setInterval(() => {
-      if (reading || !client.isConnected()) return;
-      reading = true;
-      void readRecordingChunk(recUri, streamOffsetRef.current)
-        .then((chunk) => {
-          if (!chunk) return;
-          streamOffsetRef.current = chunk.nextOffset;
-          setStreamBytesSent(chunk.nextOffset);
-          client.sendChunk(chunk.base64);
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          reading = false;
+    const startPromise = (async (): Promise<boolean> => {
+      if (streamCancelledRef.current || recordingRef.current !== recording) {
+        return false;
+      }
+      try {
+        await client.startStream({
+          filename: "stream.aac",
+          sessionId: SESSION_ID,
+          languageMode: settings.languageMode,
+          voiceGender: settings.voiceGender,
+          callbacks,
         });
-    }, CHUNK_INTERVAL_MS);
+        setWsConnected(true);
+      } catch {
+        setWsConnected(false);
+        return false;
+      }
+
+      if (streamCancelledRef.current || recordingRef.current !== recording) {
+        return false;
+      }
+
+      streamTimerRef.current = setInterval(() => {
+        if (chunkReadPromiseRef.current || streamCancelledRef.current || !client.isConnected()) {
+          return;
+        }
+        const readTask = readRecordingChunk(recUri, streamOffsetRef.current)
+          .then((chunk) => {
+            if (!chunk || streamCancelledRef.current) return;
+            streamOffsetRef.current = chunk.nextOffset;
+            setStreamBytesSent(chunk.nextOffset);
+            client.sendChunk(chunk.base64);
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            if (chunkReadPromiseRef.current === readTask) {
+              chunkReadPromiseRef.current = null;
+            }
+          });
+        chunkReadPromiseRef.current = readTask;
+      }, CHUNK_INTERVAL_MS);
+      return true;
+    })();
+    streamStartPromiseRef.current = startPromise;
   }
 
   async function beginListening(): Promise<void> {
@@ -510,6 +908,7 @@ export default function App() {
       return;
     }
     micStartingRef.current = true;
+    const myTurnId = ++turnTokenRef.current;
     try {
       const granted = await requestMicPermission();
       if (!granted) {
@@ -523,13 +922,20 @@ export default function App() {
       speechDetectedRef.current = false;
       silenceSinceRef.current = null;
       autoStoppingRef.current = false;
+      streamCancelledRef.current = false;
+      streamOffsetRef.current = 0;
+      streamStartPromiseRef.current = null;
+      chunkReadPromiseRef.current = null;
       setAudioLevel(0);
       setLiveTranscript(null);
       setLiveReply(null);
       setSpeakingText(null);
       setThinkingSteps([]);
       setStreamBytesSent(0);
-      stopChunkStreaming();
+      if (streamTimerRef.current) {
+        clearInterval(streamTimerRef.current);
+        streamTimerRef.current = null;
+      }
 
       if (recordingRef.current) {
         await stopRecording(recordingRef.current).catch(() => undefined);
@@ -539,6 +945,7 @@ export default function App() {
       const audioQueue = createAudioChunkQueue();
       activeAudioQueueRef.current = audioQueue;
       const callbacks = buildWsCallbacks(audioQueue);
+      activeCallbacksRef.current = callbacks;
       const started = await startRecording((level01, db) => {
         setAudioLevel(level01);
         if (!autoLoopRef.current || autoStoppingRef.current) return;
@@ -553,12 +960,16 @@ export default function App() {
             const active = recordingRef.current;
             recordingRef.current = null;
             if (active) {
-              void submitRecordedTurn(active, audioQueue, callbacks);
+              void submitRecordedTurn(active, audioQueue, callbacks, myTurnId);
             }
           }
         }
       });
 
+      if (turnTokenRef.current !== myTurnId) {
+        await stopRecording(started.recording).catch(() => undefined);
+        return;
+      }
       recordingRef.current = started.recording;
       if (started.isStreamableAac) {
         startAndroidChunkStreaming(started.recording, callbacks);
@@ -589,18 +1000,26 @@ export default function App() {
       if (!client) {
         throw new Error("Persistent WS not initialized");
       }
-      const tail = await readRecordingChunk(audioUri, streamOffsetRef.current).catch(() => null);
-      if (tail && tail.nextOffset > streamOffsetRef.current && client.isConnected()) {
-        streamOffsetRef.current = tail.nextOffset;
-        client.sendChunk(tail.base64);
+      const pendingStart = streamStartPromiseRef.current;
+      streamStartPromiseRef.current = null;
+      const streamStarted = pendingStart ? await pendingStart.catch(() => false) : false;
+      if (chunkReadPromiseRef.current) {
+        await chunkReadPromiseRef.current.catch(() => undefined);
+      }
+      if (streamStarted && streamOffsetRef.current > 0 && client.isConnected()) {
+        const tail = await readRecordingChunk(audioUri, streamOffsetRef.current).catch(() => null);
+        if (tail && tail.nextOffset > streamOffsetRef.current && client.isConnected()) {
+          streamOffsetRef.current = tail.nextOffset;
+          client.sendChunk(tail.base64);
+        }
       }
       const result =
-        streamOffsetRef.current > 0 && client.isConnected()
+        streamStarted && streamOffsetRef.current > 0 && client.isConnected()
           ? await client.finishStream()
           : await client.sendFileTurn({
               audioUri,
               sessionId: SESSION_ID,
-              languageMode: "auto",
+              languageMode: settings.languageMode,
               voiceGender: settings.voiceGender,
               callbacks,
             });
@@ -610,8 +1029,11 @@ export default function App() {
       return { result, streamedChunksPlayed: true };
     } catch (wsErr) {
       audioQueue.stopAll();
+      await stopPlayback();
       client?.abortTurn();
       setWsConnected(false);
+      setSpeakingText(null);
+      setVoiceState("processing");
       const wsMsg = wsErr instanceof Error ? wsErr.message : "WS failed";
       addAppLog("warn", "voice_ws_fallback", `${wsMsg}; HTTP fallback`);
       const result = await sendVoiceTurn({
@@ -619,7 +1041,7 @@ export default function App() {
         apiKey: settings.apiKey,
         audioUri,
         sessionId: SESSION_ID,
-        languageMode: "auto",
+        languageMode: settings.languageMode,
         voiceGender: settings.voiceGender,
       });
       return { result, streamedChunksPlayed: false };
@@ -629,23 +1051,27 @@ export default function App() {
   async function submitRecordedTurn(
     activeRecording: Audio.Recording,
     audioQueueArg?: AudioChunkQueue,
-    callbacksArg?: WsTurnCallbacks
+    callbacksArg?: WsTurnCallbacks,
+    turnIdArg?: number
   ): Promise<void> {
+    const turnId = turnIdArg ?? turnTokenRef.current;
     stopChunkStreaming();
     setAudioLevel(0);
     setVoiceState("processing");
     let openedExternalApp = false;
-    const audioQueue = audioQueueArg ?? createAudioChunkQueue();
+    const audioQueue = audioQueueArg ?? activeAudioQueueRef.current ?? createAudioChunkQueue();
     activeAudioQueueRef.current = audioQueue;
-    const callbacks = callbacksArg ?? buildWsCallbacks(audioQueue);
+    const callbacks = callbacksArg ?? activeCallbacksRef.current ?? buildWsCallbacks(audioQueue);
 
     try {
       const audioUri = await stopRecording(activeRecording);
+      if (turnTokenRef.current !== turnId) return;
       const { result, streamedChunksPlayed } = await executeVoiceTurnTransport(
         audioUri,
         audioQueue,
         callbacks
       );
+      if (turnTokenRef.current !== turnId) return;
 
       setLiveTranscript(null);
       setLiveReply(null);
@@ -657,7 +1083,10 @@ export default function App() {
       );
       await applyTurnResult(result, streamedChunksPlayed);
     } catch (err) {
+      if (turnTokenRef.current !== turnId) return;
       audioQueue.stopAll();
+      await stopPlayback();
+      autoLoopRef.current = false;
       const msg = err instanceof Error ? err.message : "Voice turn failed";
       setLiveTranscript(null);
       setLiveReply(null);
@@ -666,9 +1095,11 @@ export default function App() {
       setErrorMsg(msg);
       addAppLog("error", "voice_turn_error", msg);
     } finally {
-      setVoiceState("idle");
-      if (autoLoopRef.current && !openedExternalApp) {
-        void beginListening();
+      if (turnTokenRef.current === turnId) {
+        setVoiceState("idle");
+        if (autoLoopRef.current && !openedExternalApp) {
+          void beginListening();
+        }
       }
     }
   }
@@ -687,7 +1118,7 @@ export default function App() {
         apiKey: settings.apiKey,
         text,
         sessionId: SESSION_ID,
-        languageMode: "auto",
+        languageMode: settings.languageMode,
         voiceGender: settings.voiceGender,
       });
       setThinkingSteps([]);
@@ -707,8 +1138,10 @@ export default function App() {
     setErrorMsg(null);
 
     if (voiceState === "speaking") {
+      turnTokenRef.current += 1;
       activeAudioQueueRef.current?.stopAll();
       await stopPlayback();
+      wsClientRef.current?.abortTurn();
       setSpeakingText(null);
       setVoiceState("idle");
       autoLoopRef.current = true;
@@ -729,20 +1162,46 @@ export default function App() {
       setVoiceState("idle");
       return;
     }
-    await submitRecordedTurn(activeRecording);
+    await submitRecordedTurn(
+      activeRecording,
+      activeAudioQueueRef.current ?? undefined,
+      activeCallbacksRef.current ?? undefined,
+      turnTokenRef.current
+    );
   }
 
-  async function handleReplay(audioBase64: string, replyText: string): Promise<void> {
+  async function handleReplay(entry: ConversationEntry): Promise<void> {
     if (voiceState !== "idle") return;
+    const chunks =
+      entry.audioChunks && entry.audioChunks.length > 0
+        ? entry.audioChunks
+        : entry.audioBase64
+          ? [entry.audioBase64]
+          : [];
+    if (chunks.length === 0) return;
+
+    const replayTurnId = ++turnTokenRef.current;
     setVoiceState("speaking");
-    setSpeakingText(replyText);
+    setSpeakingText(entry.reply);
+    const replayQueue = createAudioChunkQueue();
+    activeAudioQueueRef.current = replayQueue;
     try {
-      await playBase64Wav(audioBase64);
+      for (const b64 of chunks) {
+        replayQueue.enqueue(b64);
+      }
+      await replayQueue.waitUntilDrained();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Audio playback failed");
+      if (turnTokenRef.current === replayTurnId) {
+        setErrorMsg(err instanceof Error ? err.message : "Audio playback failed");
+      }
     } finally {
-      setSpeakingText(null);
-      setVoiceState("idle");
+      if (activeAudioQueueRef.current === replayQueue) {
+        activeAudioQueueRef.current = null;
+      }
+      if (turnTokenRef.current === replayTurnId) {
+        setSpeakingText(null);
+        setVoiceState("idle");
+      }
     }
   }
 
@@ -791,12 +1250,26 @@ export default function App() {
     addAppLog("info", "voice_gender", `Switched to ${nextGender}`);
   }
 
+  async function handleCycleLanguageMode(): Promise<void> {
+    if (supportedLanguages.length <= 1) return;
+    const idx = supportedLanguages.indexOf(settings.languageMode);
+    const nextLang = supportedLanguages[(idx + 1) % supportedLanguages.length];
+    const next: ServerSettings = { ...settings, languageMode: nextLang };
+    setSettings(next);
+    setDraftLanguageMode(nextLang);
+    await saveSettings(next);
+    showFeedback(`Language mode: ${nextLang.toUpperCase()}`);
+    addAppLog("info", "language_mode", `Switched to ${nextLang}`);
+  }
+
   function handleOpenModule(mod: HudModuleKey): void {
     setActiveModule(mod);
     if (connected) {
       void refreshOrganizerData(settings.serverUrl, settings.apiKey);
       if (mod === "logs" && logSource === "server") {
         void refreshServerLogs(settings.serverUrl, settings.apiKey);
+      } else if (mod === "audit") {
+        void refreshAuditLogs(settings.serverUrl, settings.apiKey, auditCategory);
       }
     }
   }
@@ -824,7 +1297,7 @@ export default function App() {
             >
               <Text style={styles.statusText}>{getStatusLabel(connected)}</Text>
             </Pressable>
-            <Pressable style={styles.settingsBtn} onPress={() => setSettingsOpen(true)}>
+            <Pressable style={styles.settingsBtn} onPress={handleOpenSettings}>
               <Text style={styles.settingsBtnText}>CFG</Text>
             </Pressable>
           </View>
@@ -865,11 +1338,14 @@ export default function App() {
           streamBytesSent={streamBytesSent}
           wsConnected={wsConnected}
           voiceGender={settings.voiceGender}
+          languageMode={settings.languageMode}
+          supportedLanguages={supportedLanguages}
           onToggleVoiceGender={() => void handleToggleVoiceGender()}
+          onCycleLanguageMode={() => void handleCycleLanguageMode()}
           onOpenModule={handleOpenModule}
           onMicPress={() => void handleMicPress()}
           onSendText={(txt) => void handleSendText(txt)}
-          onReplay={(b64, txt) => void handleReplay(b64, txt)}
+          onReplay={(entry) => void handleReplay(entry)}
         />
       </KeyboardAvoidingView>
 
@@ -891,6 +1367,10 @@ export default function App() {
         serverLogs={serverLogs}
         logSource={logSource}
         loadingLogs={loadingLogs}
+        auditItems={auditItems}
+        auditSummary={auditSummary}
+        auditCategory={auditCategory}
+        loadingAudit={loadingAudit}
         onClose={() => setActiveModule(null)}
         onChangeNewTodo={setNewTodo}
         onAddTodo={() => {
@@ -1011,6 +1491,15 @@ export default function App() {
         }}
         onRefreshServerLogs={() => void refreshServerLogs(settings.serverUrl, settings.apiKey)}
         onClearAppLogs={() => setAppLogs([])}
+        onChangeAuditCategory={(cat) => {
+          setAuditCategory(cat);
+          if (connected) {
+            void refreshAuditLogs(settings.serverUrl, settings.apiKey, cat);
+          }
+        }}
+        onRefreshAudit={() =>
+          void refreshAuditLogs(settings.serverUrl, settings.apiKey, auditCategory)
+        }
       />
 
       <SettingsModal
@@ -1019,15 +1508,71 @@ export default function App() {
         draftUrl={draftUrl}
         draftKey={draftKey}
         draftVoiceGender={draftVoiceGender}
+        draftLanguageMode={draftLanguageMode}
+        supportedLanguages={supportedLanguages}
+        languageNote={languageNote}
+        loadingLlm={loadingLlmSettings}
+        llmSynced={llmSynced}
+        hasServerLlmKey={hasServerLlmKey}
+        draftClearLlmKey={draftClearLlmKey}
+        draftLlmProvider={draftLlmProvider}
+        draftLlmModel={draftLlmModel}
+        draftLlmApiKey={draftLlmApiKey}
+        draftLlmBaseUrl={draftLlmBaseUrl}
+        draftLlmTimeoutS={draftLlmTimeoutS}
+        draftLlmMaxTokens={draftLlmMaxTokens}
+        draftLlmMemoryTurns={draftLlmMemoryTurns}
         saving={savingSettings}
         clearing={clearingMemory}
         modalError={modalError}
         onChangeName={setDraftName}
-        onChangeUrl={setDraftUrl}
-        onChangeKey={setDraftKey}
+        onChangeUrl={handleChangeDraftUrl}
+        onChangeKey={handleChangeDraftKey}
         onChangeVoiceGender={setDraftVoiceGender}
+        onChangeLanguageMode={setDraftLanguageMode}
+        onSyncLlm={() => {
+          setModalError(null);
+          const targetUrl = draftUrl.trim() || settings.serverUrl;
+          const targetKey = draftKey.trim();
+          void syncLlmFromServer(targetUrl, targetKey, { showErrorsInModal: true });
+        }}
+        onChangeLlmProvider={handleChangeLlmProvider}
+        onChangeLlmModel={(val) => {
+          setDraftLlmModel(val);
+          setLlmDirty(true);
+        }}
+        onChangeLlmApiKey={(val) => {
+          setDraftLlmApiKey(val);
+          if (val.trim()) {
+            setDraftClearLlmKey(false);
+          }
+          setLlmDirty(true);
+        }}
+        onToggleClearLlmKey={() => {
+          setDraftClearLlmKey((prev) => !prev);
+          setDraftLlmApiKey("");
+          setLlmDirty(true);
+        }}
+        onChangeLlmBaseUrl={(val) => {
+          setDraftLlmBaseUrl(val);
+          setLlmDirty(true);
+        }}
+        onChangeLlmTimeoutS={(val) => {
+          setDraftLlmTimeoutS(val);
+          setLlmDirty(true);
+        }}
+        onChangeLlmMaxTokens={(val) => {
+          setDraftLlmMaxTokens(val);
+          setLlmDirty(true);
+        }}
+        onChangeLlmMemoryTurns={(val) => {
+          setDraftLlmMemoryTurns(val);
+          setLlmDirty(true);
+        }}
         onClearMemory={() => void handleClearMemory()}
         onCancel={() => {
+          cancelPendingLlmSync();
+          restoreLlmDraftsFromSnapshot();
           setModalError(null);
           setSettingsOpen(false);
         }}

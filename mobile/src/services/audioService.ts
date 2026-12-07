@@ -2,6 +2,7 @@ import { Audio, AVPlaybackStatus } from "expo-av";
 import * as FileSystem from "expo-file-system";
 
 let activePlaybackStop: (() => void) | null = null;
+let playbackSeq = 0;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -149,7 +150,7 @@ export async function playBase64Wav(audioBase64: string): Promise<void> {
     throw new Error("Cache directory unavailable for audio playback");
   }
 
-  const fileUri = `${cacheDir}assistant_reply_${Date.now()}.wav`;
+  const fileUri = `${cacheDir}assistant_reply_${Date.now()}_${++playbackSeq}.wav`;
   await FileSystem.writeAsStringAsync(fileUri, audioBase64, {
     encoding: FileSystem.EncodingType.Base64,
   });
@@ -173,7 +174,7 @@ export async function playBase64Wav(audioBase64: string): Promise<void> {
     };
     activePlaybackStop = finish;
 
-    const safetyTimer = setTimeout(finish, 15000);
+    const safetyTimer = setTimeout(finish, 120000);
     const onStatus = (status: AVPlaybackStatus) => {
       if (!status.isLoaded) {
         if (status.error) finish();
@@ -263,6 +264,7 @@ export function createAudioChunkQueue(): AudioChunkQueue {
     stopAll() {
       stopped = true;
       queue.length = 0;
+      void stopPlayback();
       notifyDrain();
     },
   };

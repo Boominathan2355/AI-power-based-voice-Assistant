@@ -15,6 +15,7 @@ logger = structlog.get_logger(__name__)
 
 app = FastAPI(title="Voice Assistant Display")
 _connections: set[WebSocket] = set()
+_server_loop: asyncio.AbstractEventLoop | None = None
 
 _INDEX_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -60,17 +61,23 @@ async def health() -> dict[str, object]:
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """Accept WebSocket clients and keep them connected for broadcasts."""
+    global _server_loop
+    _server_loop = asyncio.get_running_loop()
     await websocket.accept()
     _connections.add(websocket)
     try:
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         _connections.discard(websocket)
 
 
 async def broadcast(text: str) -> None:
     """Broadcast a text message to all connected WebSocket clients."""
+    global _server_loop
+    _server_loop = asyncio.get_running_loop()
     if not _connections:
         return
     dead: list[WebSocket] = []
@@ -85,12 +92,15 @@ async def broadcast(text: str) -> None:
 
 
 def broadcast_sync(text: str) -> None:
-    """Best-effort synchronous helper to broadcast text if an event loop is running."""
+    """Best-effort thread-safe helper to broadcast text to the display event loop."""
     try:
         loop = asyncio.get_running_loop()
         loop.create_task(broadcast(text))
+        return
     except RuntimeError:
         pass
+    if _server_loop is not None and _server_loop.is_running():
+        asyncio.run_coroutine_threadsafe(broadcast(text), _server_loop)
 
 
 def run() -> None:

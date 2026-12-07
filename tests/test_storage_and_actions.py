@@ -202,7 +202,12 @@ def test_dynamic_multi_action_and_live_context() -> None:
         {
             "actions": [
                 {"action": "add_todo", "title": "Call John"},
-                {"action": "add_expense", "amount": 250, "category": "Food", "description": "lunch"},
+                {
+                    "action": "add_expense",
+                    "amount": 250,
+                    "category": "Food",
+                    "description": "lunch",
+                },
             ]
         }
     )

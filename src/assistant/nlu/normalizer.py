@@ -19,11 +19,15 @@ THANGLISH_MAP: dict[str, str] = {
     "kattunga": "show",
 }
 
+TAMIL_TOKEN_MAP: dict[str, str] = {
+    "என்ன": "what",
+}
+
 _STRIP_PUNCT_RE = re.compile(r"^[.,!?;:'\"()\-_]+|[.,!?;:'\"()\-_]+$")
 
 
 def normalize(text: str) -> str:
-    """Lowercase text, strip boundary punctuation, and map Thanglish tokens."""
+    """Lowercase text, strip boundary punctuation, and map Thanglish/Tamil helper tokens."""
     if not text:
         return ""
     tokens: list[str] = []
@@ -31,6 +35,6 @@ def normalize(text: str) -> str:
         cleaned = _STRIP_PUNCT_RE.sub("", raw_token)
         if not cleaned:
             continue
-        mapped = THANGLISH_MAP.get(cleaned, cleaned)
+        mapped = THANGLISH_MAP.get(cleaned) or TAMIL_TOKEN_MAP.get(cleaned, cleaned)
         tokens.append(mapped)
     return " ".join(tokens)

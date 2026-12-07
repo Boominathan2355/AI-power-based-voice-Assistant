@@ -12,34 +12,59 @@ def _build_test_matcher() -> CommandMatcher:
     commands = [
         Command(
             name="time",
-            patterns=(re.compile(r"\b(time|what time|neram|மணி)\b", re.IGNORECASE),),
+            patterns=(
+                re.compile(
+                    r"(?:\b(?:what(?:'s|\s+is)?\s+(?:the\s+)?time|current\s+time|tell\s+(?:me\s+)?(?:the\s+)?time|time\s+tell|neram)\b|^\s*time\s*$|(?:^|(?<=\s))மணி(?=\s|$|[.,!?;:]))",
+                    re.IGNORECASE,
+                ),
+            ),
             handler=lambda _text: "It is 10:00 AM",
         ),
         Command(
             name="date",
-            patterns=(re.compile(r"\b(date|today|தேதி)\b", re.IGNORECASE),),
+            patterns=(
+                re.compile(
+                    r"(?:\b(?:today(?:'s)?\s+date|today\s+date|what(?:'s|\s+is)?\s+(?:the\s+)?date|current\s+date|thedi)\b|^\s*(?:date|today)\s*$|(?:^|(?<=\s))தேதி(?=\s|$|[.,!?;:]))",
+                    re.IGNORECASE,
+                ),
+            ),
             handler=lambda _text: "Today is Thursday",
         ),
         Command(
             name="open_chrome",
-            patterns=(re.compile(r"\b(open\s+chrome|chrome|குரோம்)\b", re.IGNORECASE),),
+            patterns=(
+                re.compile(
+                    r"(?:\bopen\s+(?:google\s+)?chrome\b|^\s*chrome\s*$|(?:^|(?<=\s))குரோம்(?=\s|$|[.,!?;:]))",
+                    re.IGNORECASE,
+                ),
+            ),
             handler=lambda _text: "Opening Chrome",
         ),
         Command(
             name="open_editor",
-            patterns=(re.compile(r"\b(open\s+(notepad|editor)|notepad)\b", re.IGNORECASE),),
+            patterns=(
+                re.compile(
+                    r"\b(?:open\s+(?:notepad|text\s+editor|editor)|launch\s+(?:notepad|editor))\b|^\s*notepad\s*$",
+                    re.IGNORECASE,
+                ),
+            ),
             handler=lambda _text: "Opening text editor",
         ),
         Command(
             name="system_status",
-            patterns=(re.compile(r"\b(system|status|cpu|ram)\b", re.IGNORECASE),),
+            patterns=(
+                re.compile(
+                    r"\b(?:system\s+status|check\s+(?:system|cpu|ram)|(?:cpu|ram|disk|battery)\s+(?:usage|status))\b|^\s*(?:system\s+status|status)\s*$",
+                    re.IGNORECASE,
+                ),
+            ),
             handler=lambda _text: "CPU 10 percent",
         ),
         Command(
             name="ocr_screen",
             patterns=(
                 re.compile(
-                    r"\b(read\s+screen|screen\s+text|what.?s\s+on\s+screen)\b",
+                    r"\b(?:read\s+(?:the\s+)?screen|screen\s+text|what.?s\s+on\s+(?:the\s+)?screen)\b",
                     re.IGNORECASE,
                 ),
             ),

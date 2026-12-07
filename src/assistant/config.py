@@ -27,6 +27,28 @@ def resolve_vad_mode(
     return configured
 
 
+def is_loopback_host(host: str) -> bool:
+    """Return True if host refers strictly to the local loopback interface."""
+    return host.strip().lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def _parse_csv_items(
+    value: object,
+    *,
+    field_name: str,
+    lowercase: bool = False,
+) -> tuple[str, ...]:
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        parts = [str(part).strip() for part in value if str(part).strip()]
+    else:
+        raise ValueError(f"{field_name} must be a comma-separated string or sequence of strings")
+    if lowercase:
+        parts = [part.lower() for part in parts]
+    return tuple(parts)
+
+
 class Settings(BaseSettings):
     """Runtime settings for the CPU-only voice assistant."""
 
@@ -51,11 +73,13 @@ class Settings(BaseSettings):
     wake_window_ms: int = Field(default=1500, ge=500, le=5000)
     ws_host: str = "127.0.0.1"
     ws_port: int = Field(default=8765, ge=1, le=65535)
-    api_host: str = "0.0.0.0"
+    api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
     api_key: str | None = None
+    api_allow_insecure: bool = False
+    cors_origins: Annotated[tuple[str, ...], NoDecode] = ()
     api_max_audio_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
-    llm_provider: Literal["none", "ollama", "gemini", "openai"] = "none"
+    llm_provider: Literal["none", "ollama", "gemini", "openai", "claude"] = "none"
     llm_model: str = "qwen2.5:1.5b"
     llm_api_key: str | None = None
     llm_base_url: str = "http://127.0.0.1:11434"
@@ -64,7 +88,7 @@ class Settings(BaseSettings):
         "Reply in 1 to 2 short spoken sentences without markdown or bullet points."
     )
     llm_timeout_s: float = Field(default=15.0, ge=1.0, le=120.0)
-    llm_max_tokens: int = Field(default=120, ge=16, le=2048)
+    llm_max_tokens: int = Field(default=256, ge=16, le=2048)
     llm_memory_turns: int = Field(default=8, ge=0, le=30)
     db_path: str = "data/assistant.db"
     music_dir: str = "data/music"
@@ -74,13 +98,13 @@ class Settings(BaseSettings):
     @field_validator("wake_words", mode="before")
     @classmethod
     def _parse_wake_words(cls, value: object) -> tuple[str, ...]:
-        if isinstance(value, str):
-            items = tuple(part.strip().lower() for part in value.split(",") if part.strip())
-            return items or ("assistant",)
-        if isinstance(value, (list, tuple)):
-            items = tuple(str(part).strip().lower() for part in value if str(part).strip())
-            return items or ("assistant",)
-        raise ValueError("wake_words must be a comma-separated string or sequence of strings")
+        items = _parse_csv_items(value, field_name="wake_words", lowercase=True)
+        return items or ("assistant",)
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: object) -> tuple[str, ...]:
+        return _parse_csv_items(value, field_name="cors_origins")
 
     @field_validator("tesseract_cmd", "api_key", "llm_api_key", mode="before")
     @classmethod
@@ -93,4 +117,11 @@ class Settings(BaseSettings):
     def _finalize_runtime_defaults(self) -> Settings:
         self.cpu_threads = resolve_cpu_threads(self.cpu_threads)
         self.vad_mode = resolve_vad_mode(self.vad_mode)
+        clean_name = self.name.strip() or "Assistant"
+        self.name = clean_name
+        name_wake = clean_name.lower()
+        if "wake_words" not in self.model_fields_set:
+            self.wake_words = (name_wake,)
+        elif name_wake not in self.wake_words:
+            self.wake_words = (name_wake, *self.wake_words)
         return self

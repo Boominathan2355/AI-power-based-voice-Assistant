@@ -3,6 +3,9 @@ import { FlatList, Pressable, Share, Text, TextInput, View } from "react-native"
 
 import { styles } from "../styles";
 import type {
+  AuditCategory,
+  AuditLogItem,
+  AuditSummary,
   ContactItem,
   CreationItem,
   ExpenseItem,
@@ -371,6 +374,109 @@ export function LogsTab(
                 {item.event}
               </Text>
               <Text style={styles.logTime}>{item.time}</Text>
+            </View>
+            {item.detail ? <Text style={styles.logDetail}>{item.detail}</Text> : null}
+          </View>
+        )}
+      />
+    </View>
+  );
+}
+
+const AUDIT_CATEGORIES: readonly AuditCategory[] = [
+  "all",
+  "turn",
+  "action",
+  "organizer",
+  "settings",
+  "auth",
+];
+
+export function AuditTab(
+  props: Readonly<{
+    items: AuditLogItem[];
+    summary: AuditSummary;
+    category: AuditCategory;
+    loading: boolean;
+    onChangeCategory: (category: AuditCategory) => void;
+    onRefresh: () => void;
+  }>
+) {
+  function handleExportAudit() {
+    if (props.items.length === 0) return;
+    const text = props.items
+      .map(
+        (item) =>
+          `[${item.created_at}] [${item.status.toUpperCase()}] [${item.category}] ${item.event}: ${item.detail}`
+      )
+      .join("\n");
+    void Share.share({ message: text });
+  }
+
+  return (
+    <View style={styles.tabBody}>
+      <View style={styles.inlineRow}>
+        <Text style={[styles.sectionTitle, { flexShrink: 1 }]}>
+          TOTAL: {props.summary.total} · OK: {props.summary.ok} · WARN: {props.summary.warn} · ERR:{" "}
+          {props.summary.error}
+        </Text>
+        <View style={{ flex: 1 }} />
+        <Pressable
+          style={[styles.settingsBtn, props.items.length === 0 && styles.micBusy]}
+          onPress={handleExportAudit}
+          disabled={props.items.length === 0}
+        >
+          <Text style={styles.settingsBtnText}>Share</Text>
+        </Pressable>
+        <Pressable
+          style={[styles.settingsBtn, props.loading && styles.micBusy]}
+          onPress={props.onRefresh}
+          disabled={props.loading}
+        >
+          <Text style={styles.settingsBtnText}>{props.loading ? "Loading..." : "Refresh"}</Text>
+        </Pressable>
+      </View>
+
+      <View style={[styles.subTabRow, { flexWrap: "wrap" }]}>
+        {AUDIT_CATEGORIES.map((cat) => (
+          <Pressable
+            key={cat}
+            style={[
+              styles.subTabBtn,
+              { minWidth: "30%" },
+              props.category === cat && styles.subTabBtnActive,
+            ]}
+            onPress={() => props.onChangeCategory(cat)}
+          >
+            <Text
+              style={[styles.subTabText, props.category === cat && styles.subTabTextActive]}
+              numberOfLines={1}
+            >
+              {cat.toUpperCase()}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+
+      <FlatList
+        data={props.items}
+        keyExtractor={(item) => String(item.id)}
+        contentContainerStyle={styles.listContent}
+        ListEmptyComponent={
+          <Text style={styles.emptyText}>
+            No audit entries yet. Turns, actions, organizer edits, and settings changes appear here.
+          </Text>
+        }
+        renderItem={({ item }) => (
+          <View style={styles.logCard}>
+            <View style={styles.logHeader}>
+              <Text style={[styles.logLevelBadge, getLogLevelStyle(item.status)]}>
+                {item.status.toUpperCase()}
+              </Text>
+              <Text style={styles.logEvent} numberOfLines={1}>
+                [{item.category.toUpperCase()}] {item.event}
+              </Text>
+              <Text style={styles.logTime}>{item.created_at}</Text>
             </View>
             {item.detail ? <Text style={styles.logDetail}>{item.detail}</Text> : null}
           </View>

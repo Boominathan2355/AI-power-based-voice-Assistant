@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import psutil
 import structlog
@@ -23,7 +24,9 @@ from assistant.core.engine import Engine
 from assistant.logging_setup import configure_logging
 from assistant.nlu.matcher import Command, CommandMatcher, load_command_patterns
 from assistant.storage.db import AssistantDB
+from assistant.tools.action_router import ActionRouter
 from assistant.tools.app_tool import ChromeTool, EditorTool
+from assistant.tools.base import Tool
 from assistant.tools.ocr_tool import OcrScreenTool
 from assistant.tools.system_tool import SystemTool
 from assistant.tools.time_tool import DateTool, TimeTool
@@ -33,12 +36,24 @@ from assistant.wake.detector import WakeWordDetector
 logger = structlog.get_logger(__name__)
 
 _DEFAULT_PATTERNS: dict[str, tuple[str, ...]] = {
-    "time": (r"\b(time|what time|neram|மணி)\b",),
-    "date": (r"\b(date|today|தேதி)\b",),
-    "open_chrome": (r"\b(open\s+chrome|chrome|குரோம்)\b",),
-    "open_editor": (r"\b(open\s+(notepad|editor)|notepad)\b",),
-    "system_status": (r"\b(system|status|cpu|ram)\b",),
-    "ocr_screen": (r"\b(read\s+screen|screen\s+text|what.?s\s+on\s+screen)\b",),
+    "time": (
+        r"(?:\b(?:what(?:'s|\s+is)?\s+(?:the\s+)?time|current\s+time|tell\s+(?:me\s+)?(?:the\s+)?time|time\s+tell|neram)\b|^\s*time\s*$|(?:^|(?<=\s))மணி(?=\s|$|[.,!?;:]))",
+    ),
+    "date": (
+        r"(?:\b(?:today(?:'s)?\s+date|today\s+date|what(?:'s|\s+is)?\s+(?:the\s+)?date|current\s+date|thedi)\b|^\s*(?:date|today)\s*$|(?:^|(?<=\s))தேதி(?=\s|$|[.,!?;:]))",
+    ),
+    "open_chrome": (
+        r"(?:\bopen\s+(?:google\s+)?chrome\b|^\s*chrome\s*$|(?:^|(?<=\s))குரோம்(?=\s|$|[.,!?;:]))",
+    ),
+    "open_editor": (
+        r"\b(?:open\s+(?:notepad|text\s+editor|editor)|launch\s+(?:notepad|editor))\b|^\s*notepad\s*$",
+    ),
+    "system_status": (
+        r"\b(?:system\s+status|check\s+(?:system|cpu|ram)|(?:cpu|ram|disk|battery)\s+(?:usage|status))\b|^\s*(?:system\s+status|status)\s*$",
+    ),
+    "ocr_screen": (
+        r"\b(?:read\s+(?:the\s+)?screen|screen\s+text|what.?s\s+on\s+(?:the\s+)?screen)\b",
+    ),
 }
 
 
@@ -47,7 +62,7 @@ def build_matcher(settings: Settings, commands_yaml: Path | None = None) -> Comm
     yaml_path = commands_yaml or Path("config/commands.yaml")
     loaded = load_command_patterns(yaml_path)
 
-    tools = {
+    tools: dict[str, Tool] = {
         "time": TimeTool(),
         "date": DateTool(),
         "open_chrome": ChromeTool(),
@@ -89,7 +104,11 @@ def run_check(settings: Settings) -> int:
         failed = True
 
     try:
-        tts = get_tts(lang_code=settings.tts_lang, cpu_threads=settings.cpu_threads, voice=settings.tts_voice)
+        tts = get_tts(
+            lang_code=settings.tts_lang,
+            cpu_threads=settings.cpu_threads,
+            voice=settings.tts_voice,
+        )
         wav = tts.synthesize_wav_bytes("Ready")
         checks["tts"] = "ok" if wav else "error: empty synthesis"
         if not wav:
@@ -99,7 +118,9 @@ def run_check(settings: Settings) -> int:
         failed = True
 
     try:
-        vad_mode = "webrtc" if settings.vad_mode == "webrtc" else "energy"
+        vad_mode: Literal["webrtc", "energy"] = (
+            "webrtc" if settings.vad_mode == "webrtc" else "energy"
+        )
         recorder = AudioRecorder(
             vad_mode=vad_mode,
             vad_aggressiveness=settings.vad_aggressiveness,
@@ -166,10 +187,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     logger.info("asr_loaded", elapsed_ms=round((time.perf_counter() - t_asr) * 1000.0, 1))
 
     t_tts = time.perf_counter()
-    tts = get_tts(lang_code=settings.tts_lang, cpu_threads=settings.cpu_threads, voice=settings.tts_voice)
+    tts = get_tts(
+        lang_code=settings.tts_lang,
+        cpu_threads=settings.cpu_threads,
+        voice=settings.tts_voice,
+    )
     logger.info("tts_loaded", elapsed_ms=round((time.perf_counter() - t_tts) * 1000.0, 1))
 
-    vad_mode = "webrtc" if settings.vad_mode == "webrtc" else "energy"
+    vad_mode: Literal["webrtc", "energy"] = (
+        "webrtc" if settings.vad_mode == "webrtc" else "energy"
+    )
     recorder = AudioRecorder(
         vad_mode=vad_mode,
         vad_aggressiveness=settings.vad_aggressiveness,
@@ -185,6 +212,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         recorder=recorder,
     )
 
+    db = AssistantDB(settings.db_path)
+    router = ActionRouter(
+        matcher,
+        db=db,
+        brain=get_brain(settings),
+        memory_turns=settings.llm_memory_turns,
+        music_dir=settings.music_dir,
+    )
     engine = Engine(
         recorder=recorder,
         asr=asr,
@@ -192,12 +227,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         matcher=matcher,
         wake_detector=wake_detector,
         player=player,
-        brain=get_brain(settings),
-        db=AssistantDB(settings.db_path),
+        router=router,
     )
 
-    engine.speak("Assistant ready")
-    engine.run_forever()
+    try:
+        engine.speak("Assistant ready")
+        engine.run_forever()
+    finally:
+        db.close()
     return 0
 
 

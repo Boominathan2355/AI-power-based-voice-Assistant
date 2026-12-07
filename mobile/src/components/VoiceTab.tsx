@@ -10,10 +10,10 @@ import {
 } from "react-native";
 
 import { styles } from "../styles";
-import type { ConversationEntry, VoiceGender } from "../types";
+import type { ConversationEntry, LanguageMode, VoiceGender } from "../types";
 
 export type VoiceState = "idle" | "recording" | "processing" | "speaking";
-export type HudModuleKey = "tasks" | "expenses" | "studio" | "contacts" | "logs";
+export type HudModuleKey = "tasks" | "expenses" | "studio" | "contacts" | "logs" | "audit";
 
 export interface ThinkingStepItem {
   step: string;
@@ -148,11 +148,14 @@ export function VoiceTab(
     streamBytesSent: number;
     wsConnected: boolean;
     voiceGender: VoiceGender;
+    languageMode: LanguageMode;
+    supportedLanguages: readonly LanguageMode[];
     onToggleVoiceGender: () => void;
+    onCycleLanguageMode: () => void;
     onOpenModule: (module: HudModuleKey) => void;
     onMicPress: () => void;
     onSendText: (text: string) => void;
-    onReplay: (audioBase64: string, replyText: string) => void;
+    onReplay: (entry: ConversationEntry) => void;
   }>
 ) {
   const [draftText, setDraftText] = useState("");
@@ -210,6 +213,7 @@ export function VoiceTab(
             ["studio", "STUDIO"],
             ["contacts", "PEOPLE"],
             ["logs", "LOGS"],
+            ["audit", "AUDIT"],
           ] as const
         ).map(([key, label]) => (
           <Pressable
@@ -277,10 +281,10 @@ export function VoiceTab(
                 </Text>
               </View>
               <Text style={styles.replyText}>{item.reply}</Text>
-              {item.audioBase64 ? (
+              {item.audioBase64 || (item.audioChunks && item.audioChunks.length > 0) ? (
                 <Pressable
                   style={styles.replayBtn}
-                  onPress={() => props.onReplay(item.audioBase64!, item.reply)}
+                  onPress={() => props.onReplay(item)}
                 >
                   <Text style={styles.replayText}>REPLAY</Text>
                 </Pressable>
@@ -293,8 +297,17 @@ export function VoiceTab(
       <View style={styles.hudFooter}>
         <View style={styles.hudTelemetryLine}>
           <Text style={styles.hudTelemetryText}>
-            WS: {props.wsConnected ? "PERSISTENT" : "STANDBY"} · LANG: AUTO
+            WS: {props.wsConnected ? "LIVE" : "IDLE"}
           </Text>
+          <Pressable
+            style={styles.settingsBtn}
+            onPress={props.onCycleLanguageMode}
+            disabled={props.supportedLanguages.length <= 1}
+          >
+            <Text style={styles.settingsBtnText}>
+              LANG: {props.languageMode.toUpperCase()}
+            </Text>
+          </Pressable>
           <Pressable style={styles.settingsBtn} onPress={props.onToggleVoiceGender}>
             <Text style={styles.settingsBtnText}>
               VOICE: {props.voiceGender === "male" ? "MALE" : "FEMALE"}

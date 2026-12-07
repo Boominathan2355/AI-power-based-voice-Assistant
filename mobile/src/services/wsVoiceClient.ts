@@ -45,8 +45,7 @@ interface WsAccumulator {
   reply: string;
   action: AssistantAction | null;
   actions: AssistantAction[];
-  firstChunkAudio: string | null;
-  chunkCount: number;
+  audioChunks: string[];
 }
 
 function emptyAccumulator(): WsAccumulator {
@@ -57,8 +56,7 @@ function emptyAccumulator(): WsAccumulator {
     reply: "",
     action: null,
     actions: [],
-    firstChunkAudio: null,
-    chunkCount: 0,
+    audioChunks: [],
   };
 }
 
@@ -66,7 +64,7 @@ function readStr(value: unknown, fallback = ""): string {
   return typeof value === "string" && value.length > 0 ? value : fallback;
 }
 
-function toWebSocketUrl(serverUrl: string, apiKey: string): string {
+function toWebSocketUrl(serverUrl: string): string {
   let base = serverUrl.trim();
   while (base.endsWith("/")) {
     base = base.slice(0, -1);
@@ -78,10 +76,7 @@ function toWebSocketUrl(serverUrl: string, apiKey: string): string {
     wsBase = `ws://${base.slice("http://".length)}`;
   }
 
-  const key = apiKey.trim();
-  return key
-    ? `${wsBase}/api/v1/ws/turn?api_key=${encodeURIComponent(key)}`
-    : `${wsBase}/api/v1/ws/turn`;
+  return `${wsBase}/api/v1/ws/turn`;
 }
 
 function parseWsJson(
@@ -107,8 +102,7 @@ function handleMediaEvent(
   if (msgType === "audio_chunk") {
     const chunkB64 = readStr(msg.audio_base64);
     if (chunkB64) {
-      acc.chunkCount += 1;
-      acc.firstChunkAudio ??= chunkB64;
+      acc.audioChunks.push(chunkB64);
       const idx = typeof msg.index === "number" ? msg.index : 0;
       callbacks?.onAudioChunk?.(chunkB64, readStr(msg.text), idx);
     }
@@ -118,8 +112,8 @@ function handleMediaEvent(
     let finalAudio: string | null = null;
     if (typeof msg.audio_base64 === "string") {
       finalAudio = msg.audio_base64;
-    } else if (acc.chunkCount === 1) {
-      finalAudio = acc.firstChunkAudio;
+    } else if (acc.audioChunks.length === 1) {
+      finalAudio = acc.audioChunks[0];
     }
     onComplete({
       transcript: acc.transcript,
@@ -129,6 +123,7 @@ function handleMediaEvent(
       action: acc.action,
       actions: acc.actions,
       audio_base64: finalAudio,
+      audio_chunks: acc.audioChunks.length > 0 ? [...acc.audioChunks] : undefined,
     });
     return true;
   }
@@ -187,8 +182,10 @@ function processWsEvent(
 }
 
 export function createPersistentWsClient(serverUrl: string, apiKey: string): PersistentWsClient {
-  const wsUrl = toWebSocketUrl(serverUrl, apiKey);
+  const wsUrl = toWebSocketUrl(serverUrl);
+  const cleanKey = apiKey.trim();
   let ws: WebSocket | null = null;
+  let isAuthenticated = false;
   let closedByOwner = false;
   let connectPromise: Promise<void> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -222,7 +219,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
   };
 
   const connect = (): Promise<void> => {
-    if (ws?.readyState === WebSocket.OPEN) {
+    if (ws?.readyState === WebSocket.OPEN && isAuthenticated) {
       return Promise.resolve();
     }
     if (connectPromise) {
@@ -231,19 +228,22 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
 
     connectPromise = new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(wsUrl);
-      let opened = false;
+      let ready = false;
+      isAuthenticated = false;
       ws = socket;
 
       const timer = setTimeout(() => {
-        if (!opened) {
+        if (!ready) {
           socket.close();
           connectPromise = null;
           reject(new Error("WebSocket connect timed out"));
         }
       }, 6000);
 
-      socket.onopen = () => {
-        opened = true;
+      const markReady = () => {
+        if (ready) return;
+        ready = true;
+        isAuthenticated = true;
         clearTimeout(timer);
         connectPromise = null;
         stopPing();
@@ -255,9 +255,17 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
         resolve();
       };
 
+      socket.onopen = () => {
+        if (cleanKey) {
+          socket.send(JSON.stringify({ type: "auth", api_key: cleanKey }));
+        } else {
+          markReady();
+        }
+      };
+
       socket.onerror = () => {
         clearTimeout(timer);
-        if (!opened) {
+        if (!ready) {
           connectPromise = null;
           reject(new Error("WebSocket connection failed"));
         }
@@ -267,18 +275,38 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
       socket.onclose = (ev) => {
         clearTimeout(timer);
         stopPing();
+        isAuthenticated = false;
         if (ws === socket) {
           ws = null;
         }
         connectPromise = null;
         const msg = ev.code === 4401 ? "Unauthorized (API key)" : "WebSocket closed";
-        if (!opened) {
+        if (!ready) {
           reject(new Error(msg));
         }
         failActiveTurn(new Error(msg));
       };
 
       socket.onmessage = (event) => {
+        if (!ready && cleanKey) {
+          const parsed = parseWsJson(event.data, (err) => {
+            clearTimeout(timer);
+            connectPromise = null;
+            socket.close();
+            reject(err);
+          });
+          if (parsed && parsed.type === "auth_ok") {
+            markReady();
+            return;
+          }
+          if (parsed && parsed.type === "error") {
+            clearTimeout(timer);
+            connectPromise = null;
+            socket.close();
+            reject(new Error(readStr(parsed.detail, "Unauthorized (API key)")));
+            return;
+          }
+        }
         processWsEvent(
           event.data,
           acc,
@@ -312,7 +340,7 @@ export function createPersistentWsClient(serverUrl: string, apiKey: string): Per
     });
 
   return {
-    isConnected: () => Boolean(ws?.readyState === WebSocket.OPEN),
+    isConnected: () => Boolean(ws?.readyState === WebSocket.OPEN && isAuthenticated),
     connect: () => (closedByOwner ? Promise.reject(new Error("Client closed")) : connect()),
     async startStream(params) {
       await connect();

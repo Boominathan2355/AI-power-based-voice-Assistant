@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -11,10 +12,38 @@ from typing import Any
 _DELETABLE_TABLES = frozenset({"todos", "reminders", "contacts", "notes", "expenses", "creations"})
 _DONE_TABLES = frozenset({"todos", "reminders"})
 _MAX_MEMORY_ROWS_PER_SESSION = 100
+_MAX_MEMORY_SESSIONS = 100
+_SCHEMA_VERSION = 1
 
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _escape_like(fragment: str) -> str:
+    """Escape SQL LIKE wildcard characters so user input matches literally."""
+    return fragment.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _clamp_limit(limit: int, *, default: int = 50, max_limit: int = 500) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return default
+    return max(1, min(limit, max_limit))
+
+
+def normalize_due_at_utc(raw: str) -> str:
+    """Parse an ISO-8601 timestamp string and normalize it to UTC ISO-8601."""
+    clean = raw.strip()
+    if not clean:
+        raise ValueError("Reminder due_at cannot be empty")
+    parsed = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+    try:
+        if parsed.tzinfo is None:
+            local_tz = datetime.now().astimezone().tzinfo or UTC
+            parsed = parsed.replace(tzinfo=local_tz)
+        return parsed.astimezone(UTC).isoformat(timespec="seconds")
+    except OverflowError as exc:
+        raise ValueError("Reminder due_at is out of range") from exc
 
 
 class AssistantDB:
@@ -44,6 +73,8 @@ class AssistantDB:
                     done INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_todos_done
+                    ON todos (done, id DESC);
                 CREATE TABLE IF NOT EXISTS reminders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     title TEXT NOT NULL,
@@ -51,6 +82,8 @@ class AssistantDB:
                     done INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_reminders_done_due
+                    ON reminders (done, due_at ASC, id DESC);
                 CREATE TABLE IF NOT EXISTS contacts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -88,9 +121,26 @@ class AssistantDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_memory_session
                     ON memory (session_id, id DESC);
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_cat_id
+                    ON audit_logs (category, id DESC);
+                PRAGMA user_version = 1;
                 """
             )
             self._conn.commit()
+
+    def schema_version(self) -> int:
+        """Return the current SQLite schema PRAGMA user_version."""
+        with self._lock:
+            row = self._conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row is not None else _SCHEMA_VERSION
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -100,42 +150,42 @@ class AssistantDB:
     def _delete_by_id(self, table: str, row_id: int) -> bool:
         if table not in _DELETABLE_TABLES:
             raise ValueError(f"Unsupported table: {table}")
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))  # noqa: S608
-            self._conn.commit()
             return cur.rowcount > 0
 
     def _set_done(self, table: str, row_id: int, done: bool) -> bool:
         if table not in _DONE_TABLES:
             raise ValueError(f"Unsupported table: {table}")
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 f"UPDATE {table} SET done = ? WHERE id = ?",  # noqa: S608
                 (1 if done else 0, row_id),
             )
-            self._conn.commit()
             return cur.rowcount > 0
 
     # ---- Todos ----
     def add_todo(self, title: str) -> dict[str, Any]:
-        now = _utc_now_iso()
         clean = title.strip()
-        with self._lock:
+        if not clean:
+            raise ValueError("Todo title cannot be empty")
+        now = _utc_now_iso()
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?)",
                 (clean, now),
             )
-            self._conn.commit()
             row_id = int(cur.lastrowid or 0)
         return {"id": row_id, "title": clean, "done": False, "created_at": now}
 
-    def list_todos(self, *, include_done: bool = True) -> list[dict[str, Any]]:
+    def list_todos(self, *, include_done: bool = True, limit: int = 200) -> list[dict[str, Any]]:
+        safe_limit = _clamp_limit(limit, default=200)
         query = "SELECT id, title, done, created_at FROM todos"
         if not include_done:
             query += " WHERE done = 0"
-        query += " ORDER BY id DESC"
+        query += " ORDER BY id DESC LIMIT ?"
         with self._lock:
-            rows = self._conn.execute(query).fetchall()
+            rows = self._conn.execute(query, (safe_limit,)).fetchall()
         return [
             {
                 "id": r["id"],
@@ -153,15 +203,19 @@ class AssistantDB:
         frag = title_fragment.strip().lower()
         if not frag:
             return None
-        with self._lock:
+        pattern = f"%{_escape_like(frag)}%"
+        with self._lock, self._conn:
             row = self._conn.execute(
-                "SELECT id, title FROM todos WHERE done = 0 AND lower(title) LIKE ? ORDER BY id DESC LIMIT 1",
-                (f"%{frag}%",),
+                """
+                SELECT id, title FROM todos
+                WHERE done = 0 AND lower(title) LIKE ? ESCAPE '\\'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (pattern,),
             ).fetchone()
             if row is None:
                 return None
             self._conn.execute("UPDATE todos SET done = 1 WHERE id = ?", (row["id"],))
-            self._conn.commit()
             return {"id": row["id"], "title": row["title"], "done": True}
 
     def delete_todo(self, todo_id: int) -> bool:
@@ -169,30 +223,35 @@ class AssistantDB:
 
     # ---- Reminders ----
     def add_reminder(self, title: str, due_at: str) -> dict[str, Any]:
-        now = _utc_now_iso()
         clean = title.strip()
-        with self._lock:
+        if not clean:
+            raise ValueError("Reminder title cannot be empty")
+        normalized_due = normalize_due_at_utc(due_at)
+        now = _utc_now_iso()
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO reminders (title, due_at, done, created_at) VALUES (?, ?, 0, ?)",
-                (clean, due_at, now),
+                (clean, normalized_due, now),
             )
-            self._conn.commit()
             row_id = int(cur.lastrowid or 0)
         return {
             "id": row_id,
             "title": clean,
-            "due_at": due_at,
+            "due_at": normalized_due,
             "done": False,
             "created_at": now,
         }
 
-    def list_reminders(self, *, include_done: bool = True) -> list[dict[str, Any]]:
+    def list_reminders(
+        self, *, include_done: bool = True, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        safe_limit = _clamp_limit(limit, default=200)
         query = "SELECT id, title, due_at, done, created_at FROM reminders"
         if not include_done:
             query += " WHERE done = 0"
-        query += " ORDER BY due_at ASC, id DESC"
+        query += " ORDER BY due_at ASC, id DESC LIMIT ?"
         with self._lock:
-            rows = self._conn.execute(query).fetchall()
+            rows = self._conn.execute(query, (safe_limit,)).fetchall()
         return [
             {
                 "id": r["id"],
@@ -214,7 +273,9 @@ class AssistantDB:
     def upsert_contact(self, name: str, phone: str) -> dict[str, Any]:
         clean_name = name.strip()
         clean_phone = phone.strip()
-        with self._lock:
+        if not clean_name or not clean_phone:
+            raise ValueError("Contact name and phone cannot be empty")
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO contacts (name, phone) VALUES (?, ?)
@@ -222,35 +283,46 @@ class AssistantDB:
                 """,
                 (clean_name, clean_phone),
             )
-            self._conn.commit()
             row = self._conn.execute(
                 "SELECT id, name, phone FROM contacts WHERE name = ?",
                 (clean_name,),
             ).fetchone()
         return {"id": int(row["id"]), "name": row["name"], "phone": row["phone"]}
 
-    def find_contact(self, name_query: str) -> dict[str, Any] | None:
+    def find_contacts(self, name_query: str) -> list[dict[str, Any]]:
+        """Return matching contacts (exact case-insensitive match first, else LIKE matches)."""
         clean = name_query.strip().lower()
         if not clean:
-            return None
+            return []
+        pattern = f"%{_escape_like(clean)}%"
         with self._lock:
-            row = self._conn.execute(
+            exact = self._conn.execute(
                 "SELECT id, name, phone FROM contacts WHERE lower(name) = ? LIMIT 1",
                 (clean,),
-            ).fetchone()
-            if row is None:
-                row = self._conn.execute(
-                    "SELECT id, name, phone FROM contacts WHERE lower(name) LIKE ? LIMIT 1",
-                    (f"%{clean}%",),
-                ).fetchone()
-        if row is None:
-            return None
-        return {"id": row["id"], "name": row["name"], "phone": row["phone"]}
+            ).fetchall()
+            if exact:
+                rows = exact
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, name, phone FROM contacts
+                    WHERE lower(name) LIKE ? ESCAPE '\\'
+                    ORDER BY name ASC LIMIT 10
+                    """,
+                    (pattern,),
+                ).fetchall()
+        return [{"id": r["id"], "name": r["name"], "phone": r["phone"]} for r in rows]
 
-    def list_contacts(self) -> list[dict[str, Any]]:
+    def find_contact(self, name_query: str) -> dict[str, Any] | None:
+        matches = self.find_contacts(name_query)
+        return matches[0] if matches else None
+
+    def list_contacts(self, *, limit: int = 500) -> list[dict[str, Any]]:
+        safe_limit = _clamp_limit(limit, default=500)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, name, phone FROM contacts ORDER BY name ASC"
+                "SELECT id, name, phone FROM contacts ORDER BY name ASC LIMIT ?",
+                (safe_limit,),
             ).fetchall()
         return [{"id": r["id"], "name": r["name"], "phone": r["phone"]} for r in rows]
 
@@ -259,21 +331,24 @@ class AssistantDB:
 
     # ---- Notes ----
     def add_note(self, content: str) -> dict[str, Any]:
-        now = _utc_now_iso()
         clean = content.strip()
-        with self._lock:
+        if not clean:
+            raise ValueError("Note content cannot be empty")
+        now = _utc_now_iso()
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO notes (content, created_at) VALUES (?, ?)",
                 (clean, now),
             )
-            self._conn.commit()
             row_id = int(cur.lastrowid or 0)
         return {"id": row_id, "content": clean, "created_at": now}
 
-    def list_notes(self) -> list[dict[str, Any]]:
+    def list_notes(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        safe_limit = _clamp_limit(limit, default=200)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, content, created_at FROM notes ORDER BY id DESC"
+                "SELECT id, content, created_at FROM notes ORDER BY id DESC LIMIT ?",
+                (safe_limit,),
             ).fetchall()
         return [
             {"id": r["id"], "content": r["content"], "created_at": r["created_at"]}
@@ -285,11 +360,15 @@ class AssistantDB:
 
     # ---- Conversation Memory ----
     def append_memory(self, session_id: str, role: str, content: str) -> None:
+        clean_session = session_id.strip()
+        clean_content = content.strip()
+        if not clean_session or role not in ("user", "assistant") or not clean_content:
+            return
         now = _utc_now_iso()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO memory (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                (session_id, role, content, now),
+                (clean_session, role, clean_content, now),
             )
             self._conn.execute(
                 """
@@ -297,13 +376,24 @@ class AssistantDB:
                     SELECT id FROM memory WHERE session_id = ? ORDER BY id DESC LIMIT ?
                 )
                 """,
-                (session_id, session_id, _MAX_MEMORY_ROWS_PER_SESSION),
+                (clean_session, clean_session, _MAX_MEMORY_ROWS_PER_SESSION),
             )
-            self._conn.commit()
+            self._conn.execute(
+                """
+                DELETE FROM memory WHERE session_id NOT IN (
+                    SELECT session_id FROM memory
+                    GROUP BY session_id
+                    ORDER BY MAX(id) DESC
+                    LIMIT ?
+                )
+                """,
+                (_MAX_MEMORY_SESSIONS,),
+            )
 
     def get_recent_memory(self, session_id: str, limit: int = 8) -> list[dict[str, str]]:
         if limit <= 0:
             return []
+        safe_limit = _clamp_limit(limit, default=8, max_limit=100)
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -312,14 +402,16 @@ class AssistantDB:
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (session_id, limit),
+                (session_id.strip(), safe_limit),
             ).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
     def clear_memory(self, session_id: str) -> int:
-        with self._lock:
-            cur = self._conn.execute("DELETE FROM memory WHERE session_id = ?", (session_id,))
-            self._conn.commit()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM memory WHERE session_id = ?",
+                (session_id.strip(),),
+            )
             return cur.rowcount
 
     # ---- Expenses ----
@@ -329,16 +421,21 @@ class AssistantDB:
         description: str,
         category: str = "General",
     ) -> dict[str, Any]:
+        if isinstance(amount, bool):
+            raise ValueError("Expense amount must be a number")
+        amt = float(amount)
+        if not math.isfinite(amt) or amt <= 0:
+            raise ValueError("Expense amount must be positive and finite")
         now = _utc_now_iso()
-        clean_desc = description.strip() or category
         clean_cat = category.strip().title() or "General"
-        rounded = round(float(amount), 2)
-        with self._lock:
+        clean_desc = description.strip() or clean_cat
+        rounded = round(amt, 2)
+        with self._lock, self._conn:
             cur = self._conn.execute(
-                "INSERT INTO expenses (amount, category, description, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO expenses (amount, category, description, created_at) "
+                "VALUES (?, ?, ?, ?)",
                 (rounded, clean_cat, clean_desc, now),
             )
-            self._conn.commit()
             row_id = int(cur.lastrowid or 0)
         return {
             "id": row_id,
@@ -349,10 +446,12 @@ class AssistantDB:
         }
 
     def list_expenses(self, limit: int = 50) -> list[dict[str, Any]]:
+        safe_limit = _clamp_limit(limit)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, amount, category, description, created_at FROM expenses ORDER BY id DESC LIMIT ?",
-                (limit,),
+                "SELECT id, amount, category, description, created_at "
+                "FROM expenses ORDER BY id DESC LIMIT ?",
+                (safe_limit,),
             ).fetchall()
         return [
             {
@@ -378,16 +477,17 @@ class AssistantDB:
 
     # ---- Creative Studio (Stories, Songs, Ideas) ----
     def add_creation(self, kind: str, title: str, content: str) -> dict[str, Any]:
+        clean_content = content.strip()
+        if not clean_content:
+            raise ValueError("Creation content cannot be empty")
         now = _utc_now_iso()
         clean_kind = kind.strip().lower() or "idea"
         clean_title = title.strip()[:120] or clean_kind.title()
-        clean_content = content.strip()
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO creations (kind, title, content, created_at) VALUES (?, ?, ?, ?)",
                 (clean_kind, clean_title, clean_content, now),
             )
-            self._conn.commit()
             row_id = int(cur.lastrowid or 0)
         return {
             "id": row_id,
@@ -403,12 +503,19 @@ class AssistantDB:
         kind: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
+        safe_limit = _clamp_limit(limit)
         if kind:
-            query = "SELECT id, kind, title, content, created_at FROM creations WHERE kind = ? ORDER BY id DESC LIMIT ?"
-            params: tuple[Any, ...] = (kind.strip().lower(), limit)
+            query = (
+                "SELECT id, kind, title, content, created_at "
+                "FROM creations WHERE kind = ? ORDER BY id DESC LIMIT ?"
+            )
+            params: tuple[Any, ...] = (kind.strip().lower(), safe_limit)
         else:
-            query = "SELECT id, kind, title, content, created_at FROM creations ORDER BY id DESC LIMIT ?"
-            params = (limit,)
+            query = (
+                "SELECT id, kind, title, content, created_at "
+                "FROM creations ORDER BY id DESC LIMIT ?"
+            )
+            params = (safe_limit,)
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
         return [
@@ -424,3 +531,92 @@ class AssistantDB:
 
     def delete_creation(self, creation_id: int) -> bool:
         return self._delete_by_id("creations", creation_id)
+
+    # ---- Audit Logs ----
+    def add_audit_log(
+        self,
+        category: str,
+        event: str,
+        *,
+        status: str = "ok",
+        detail: str = "",
+    ) -> dict[str, Any]:
+        clean_cat = category.strip().lower()[:40] or "system"
+        clean_event = event.strip()[:80] or "event"
+        clean_status = status.strip().lower()
+        if clean_status not in ("ok", "warn", "error"):
+            clean_status = "ok"
+        clean_detail = detail.strip()[:500]
+        now = _utc_now_iso()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO audit_logs (category, event, status, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (clean_cat, clean_event, clean_status, clean_detail, now),
+            )
+            row_id = int(cur.lastrowid or 0)
+            self._conn.execute(
+                "DELETE FROM audit_logs WHERE id <= "
+                "(SELECT COALESCE(MAX(id), 0) - 2000 FROM audit_logs)"
+            )
+        return {
+            "id": row_id,
+            "category": clean_cat,
+            "event": clean_event,
+            "status": clean_status,
+            "detail": clean_detail,
+            "created_at": now,
+        }
+
+    def list_audit_logs(
+        self,
+        *,
+        category: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        safe_limit = _clamp_limit(limit, default=100, max_limit=500)
+        clean_cat = category.strip().lower() if category else ""
+        if clean_cat and clean_cat != "all":
+            query = (
+                "SELECT id, category, event, status, detail, created_at "
+                "FROM audit_logs WHERE category = ? ORDER BY id DESC LIMIT ?"
+            )
+            params: tuple[Any, ...] = (clean_cat, safe_limit)
+        else:
+            query = (
+                "SELECT id, category, event, status, detail, created_at "
+                "FROM audit_logs ORDER BY id DESC LIMIT ?"
+            )
+            params = (safe_limit,)
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "category": r["category"],
+                "event": r["event"],
+                "status": r["status"],
+                "detail": r["detail"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def audit_summary(self) -> dict[str, Any]:
+        with self._lock:
+            status_rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM audit_logs GROUP BY status"
+            ).fetchall()
+            cat_rows = self._conn.execute(
+                "SELECT category, COUNT(*) AS cnt FROM audit_logs GROUP BY category"
+            ).fetchall()
+        by_status = {str(r["status"]): int(r["cnt"]) for r in status_rows}
+        by_category = {str(r["category"]): int(r["cnt"]) for r in cat_rows}
+        total = sum(by_status.values())
+        return {
+            "total": total,
+            "ok": by_status.get("ok", 0),
+            "warn": by_status.get("warn", 0),
+            "error": by_status.get("error", 0),
+            "by_category": by_category,
+        }

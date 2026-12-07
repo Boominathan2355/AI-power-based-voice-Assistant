@@ -60,7 +60,7 @@ class OcrScreenTool:
 
         try:
             image = self._grabber.grab_screen()
-            raw_text = pytesseract.image_to_string(image, config="--psm 6 --oem 3")
+            raw_text = pytesseract.image_to_string(image, config="--psm 6 --oem 3", timeout=10)
         except Exception as exc:
             logger.warning("ocr_screen_failed", error=str(exc))
             return "Could not read the screen"

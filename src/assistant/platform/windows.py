@@ -41,11 +41,16 @@ class WindowsAppLauncher:
     }
 
     def launch(self, app_key: str) -> bool:
-        """Launch the first available Windows application for app_key."""
-        candidates = self._APP_CANDIDATES.get(app_key, (app_key,))
+        """Launch the first available Windows application for an allowlisted app_key."""
+        candidates = self._APP_CANDIDATES.get(app_key)
+        if candidates is None:
+            return False
+        startfile = getattr(os, "startfile", None)
+        if startfile is None:
+            return False
         for target in candidates:
             try:
-                os.startfile(target)  # type: ignore[attr-defined]
+                startfile(target)
                 return True
             except Exception as exc:
                 logger.warning("windows_app_launch_failed", target=target, error=str(exc))

@@ -24,7 +24,10 @@ class SystemTool:
         mem = round(psutil.virtual_memory().percent)
         disk = round(psutil.disk_usage(_disk_root()).percent)
 
-        battery = psutil.sensors_battery()
+        try:
+            battery = psutil.sensors_battery()
+        except Exception:
+            battery = None
         if battery is not None:
             batt_pct = round(battery.percent)
             return (

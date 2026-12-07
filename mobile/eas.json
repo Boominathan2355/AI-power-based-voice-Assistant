@@ -14,7 +14,7 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_SERVER_URL": "https://8080-agrd6depyuku7n3qmyp5rp2gmm.instabox.tech"
+        "EXPO_PUBLIC_SERVER_URL": "https://voice.example.com"
       }
     },
     "production": {

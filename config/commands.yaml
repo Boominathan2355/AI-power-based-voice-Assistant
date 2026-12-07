@@ -1,19 +1,19 @@
 commands:
   time:
     patterns:
-      - '\b(time|what time|neram|மணி)\b'
+      - '(?:\b(?:what(?:\x27s|\s+is)?\s+(?:the\s+)?time|current\s+time|tell\s+(?:me\s+)?(?:the\s+)?time|time\s+tell|neram)\b|^\s*time\s*$|(?:^|(?<=\s))மணி(?=\s|$|[.,!?;:]))'
   date:
     patterns:
-      - '\b(date|today|தேதி)\b'
+      - '(?:\b(?:today(?:\x27s)?\s+date|today\s+date|what(?:\x27s|\s+is)?\s+(?:the\s+)?date|current\s+date|thedi)\b|^\s*(?:date|today)\s*$|(?:^|(?<=\s))தேதி(?=\s|$|[.,!?;:]))'
   open_chrome:
     patterns:
-      - '\b(open\s+chrome|chrome|குரோம்)\b'
+      - '(?:\bopen\s+(?:google\s+)?chrome\b|^\s*chrome\s*$|(?:^|(?<=\s))குரோம்(?=\s|$|[.,!?;:]))'
   open_editor:
     patterns:
-      - '\b(open\s+(notepad|editor)|notepad)\b'
+      - '\b(?:open\s+(?:notepad|text\s+editor|editor)|launch\s+(?:notepad|editor))\b|^\s*notepad\s*$'
   system_status:
     patterns:
-      - '\b(system|status|cpu|ram)\b'
+      - '\b(?:system\s+status|check\s+(?:system|cpu|ram)|(?:cpu|ram|disk|battery)\s+(?:usage|status))\b|^\s*(?:system\s+status|status)\s*$'
   ocr_screen:
     patterns:
-      - '\b(read\s+screen|screen\s+text|what.?s\s+on\s+screen)\b'
+      - '\b(?:read\s+(?:the\s+)?screen|screen\s+text|what.?s\s+on\s+(?:the\s+)?screen)\b'

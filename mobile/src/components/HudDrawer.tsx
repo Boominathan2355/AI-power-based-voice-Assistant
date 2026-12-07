@@ -3,6 +3,9 @@ import { Modal, Pressable, Text, View } from "react-native";
 
 import { styles } from "../styles";
 import type {
+  AuditCategory,
+  AuditLogItem,
+  AuditSummary,
   ContactItem,
   CreationItem,
   ExpenseItem,
@@ -11,6 +14,7 @@ import type {
   TodoItem,
 } from "../types";
 import {
+  AuditTab,
   ContactsTab,
   ExpensesTab,
   LogsTab,
@@ -26,6 +30,7 @@ const MODULE_TITLES: Record<HudModuleKey, string> = {
   studio: "MODULE // CREATIVE STUDIO",
   contacts: "MODULE // CONTACTS",
   logs: "MODULE // TELEMETRY LOGS",
+  audit: "MODULE // AUDIT TRAIL",
 };
 
 export function HudDrawer(
@@ -47,6 +52,10 @@ export function HudDrawer(
     serverLogs: LogEntry[];
     logSource: "app" | "server";
     loadingLogs: boolean;
+    auditItems: AuditLogItem[];
+    auditSummary: AuditSummary;
+    auditCategory: AuditCategory;
+    loadingAudit: boolean;
     onClose: () => void;
     onChangeNewTodo: (val: string) => void;
     onAddTodo: () => void;
@@ -67,6 +76,8 @@ export function HudDrawer(
     onChangeLogSource: (src: "app" | "server") => void;
     onRefreshServerLogs: () => void;
     onClearAppLogs: () => void;
+    onChangeAuditCategory: (category: AuditCategory) => void;
+    onRefreshAudit: () => void;
   }>
 ) {
   const [tasksSubTab, setTasksSubTab] = useState<"todos" | "reminders">("todos");
@@ -149,6 +160,18 @@ export function HudDrawer(
           onChangePhone={props.onChangeContactPhone}
           onSave={props.onSaveContact}
           onDelete={props.onDeleteContact}
+        />
+      );
+    }
+    if (props.activeModule === "audit") {
+      return (
+        <AuditTab
+          items={props.auditItems}
+          summary={props.auditSummary}
+          category={props.auditCategory}
+          loading={props.loadingAudit}
+          onChangeCategory={props.onChangeAuditCategory}
+          onRefresh={props.onRefreshAudit}
         />
       );
     }

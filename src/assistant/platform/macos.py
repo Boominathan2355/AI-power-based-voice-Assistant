@@ -25,7 +25,7 @@ class MacOSAudioPlayer:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
                 tmp.write(wav_bytes)
                 tmp.flush()
-                subprocess.run(["afplay", tmp.name], check=True)
+                subprocess.run(["afplay", tmp.name], check=True, timeout=30)
             return
         except Exception as exc:
             logger.warning("afplay_failed_using_fallback", error=str(exc))
@@ -43,8 +43,10 @@ class MacOSAppLauncher:
     }
 
     def launch(self, app_key: str) -> bool:
-        """Launch the first available macOS application for app_key."""
-        candidates = self._APP_CANDIDATES.get(app_key, (app_key,))
+        """Launch the first available macOS application for an allowlisted app_key."""
+        candidates = self._APP_CANDIDATES.get(app_key)
+        if candidates is None:
+            return False
         for app_name in candidates:
             try:
                 result = subprocess.run(
@@ -52,6 +54,7 @@ class MacOSAppLauncher:
                     check=False,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    timeout=10,
                 )
                 if result.returncode == 0:
                     return True

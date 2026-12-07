@@ -55,7 +55,10 @@ def test_check_server_health_unreachable() -> None:
 
 def test_run_monitor_once_exit_codes() -> None:
     """run_monitor(..., once=True) exits 0 on healthy and 1 on unhealthy."""
-    with patch("assistant.api.health_monitor.check_server_health", return_value=(True, {"status": "ok"})):
+    with patch(
+        "assistant.api.health_monitor.check_server_health",
+        return_value=(True, {"status": "ok"}),
+    ):
         assert run_monitor("http://127.0.0.1:8000", once=True) == 0
 
     with patch("assistant.api.health_monitor.check_server_health", return_value=(False, "down")):

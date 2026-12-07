@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import re
+import threading
+import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,13 +19,25 @@ import structlog
 from assistant.brain.llm_brain import BrainProtocol
 from assistant.nlu.matcher import CommandMatcher
 from assistant.storage.db import AssistantDB
+from assistant.tools.action_validator import (
+    LARGE_EXPENSE_CONFIRM_THRESHOLD,
+    MAX_ACTIONS_PER_TURN,
+    MAX_EXPENSE_AMOUNT,
+    VALID_MUSIC_PROVIDERS,
+    check_contact_target,
+    is_valid_phone_digits,
+    validate_action_payload,
+)
 
 logger = structlog.get_logger(__name__)
 
 UNMATCHED_REPLY = "Sorry, I did not catch that"
 
-_PHONE_RE = re.compile(r"^\+?[\d\s\-()]{5,20}$")
-_CALL_RE = re.compile(r"^(?:please\s+)?call\s+(\S.{0,80})$", re.IGNORECASE)
+_PHONE_RE = re.compile(r"^\+?[\d\s\-()]{5,30}$")
+_CALL_RE = re.compile(
+    r"^(?:please\s+)?call\s+(?!(?:me|us|it|this|that)\b)(\S.{0,80})$",
+    re.IGNORECASE,
+)
 _ADD_TODO_RE = re.compile(
     r"^(?:add\s+(.{1,120}?)\s+to\s+(?:my\s+)?to[\s-]?do(?:\s+list)?|"
     r"to[\s-]?do\s+add\s+(.{1,120}))$",
@@ -31,7 +48,7 @@ _LIST_TODOS_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPLETE_TODO_RE = re.compile(
-    r"^(?:mark|complete|finish)\s+(.{1,120}?)(?:\s+as\s+done|\s+done)?$",
+    r"^(?:mark|complete|finish)\s+(.{1,120}?)\s+(?:as\s+done|done)$",
     re.IGNORECASE,
 )
 _REMIND_IN_RE = re.compile(
@@ -58,6 +75,21 @@ _PLAY_MUSIC_RE = re.compile(
     r"^(?:please\s+)?play\s+(.{1,120})$",
     re.IGNORECASE,
 )
+_NON_MUSIC_PLAY_RE = re.compile(
+    r"^(?:a\s+game|chess|cricket|football|soccer|cards|tennis|badminton)\b|\bgame$",
+    re.IGNORECASE,
+)
+_CONFIRM_YES_RE = re.compile(
+    r"^(?:yes|yeah|yep|confirm|ok|okay|sure|proceed|do\s+it)(?:\s+please)?[.!]?$",
+    re.IGNORECASE,
+)
+_CONFIRM_NO_RE = re.compile(
+    r"^(?:no|nope|cancel|stop|abort|never\s+mind)[.!]?$",
+    re.IGNORECASE,
+)
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*([\s\S]*?)\s*```$", re.IGNORECASE)
+_FOR_SPLIT_RE = re.compile(r"\s+for\s+", re.IGNORECASE)
+_TO_SPLIT_RE = re.compile(r"\s+to(?:\s+|$)", re.IGNORECASE)
 _REMIND_AT_HEAD_RE = re.compile(
     r"^remind me (?:(tomorrow) )?at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?$",
     re.IGNORECASE,
@@ -73,7 +105,8 @@ _EXPENSE_SUM_RE = re.compile(
     re.IGNORECASE,
 )
 _BRIEFING_RE = re.compile(
-    r"\b(?:morning briefing|daily briefing|start my day|daily summary)\b",
+    r"\b(?:morning briefing|daily briefing|start my day|daily summary|"
+    r"upcoming events|upcoming schedule|my events)\b",
     re.IGNORECASE,
 )
 _NAVIGATE_RE = re.compile(
@@ -81,13 +114,21 @@ _NAVIGATE_RE = re.compile(
     re.IGNORECASE,
 )
 _STORY_HEAD_RE = re.compile(r"^(?:write|tell)(?: me)? (?:a )?(?:short )?story\b", re.IGNORECASE)
-_SONG_HEAD_RE = re.compile(r"^(?:write|compose|sing)(?: me)? (?:a )?(?:short )?(?:song|lyrics)\b", re.IGNORECASE)
-_IDEA_HEAD_RE = re.compile(r"^(?:create|generate|brainstorm|save) (?:an? |my )?idea\b", re.IGNORECASE)
+_SONG_HEAD_RE = re.compile(
+    r"^(?:write|compose|sing)(?: me)? (?:a )?(?:short )?(?:song|lyrics)\b",
+    re.IGNORECASE,
+)
+_IDEA_HEAD_RE = re.compile(
+    r"^(?:create|generate|brainstorm|save) (?:an? |my )?idea\b",
+    re.IGNORECASE,
+)
 _LIST_CREATIONS_RE = re.compile(
     r"\b(?:read|list|show)\s+(?:my\s+)?(?:saved\s+)?(story|stories|song|songs|lyrics|idea|ideas)\b",
     re.IGNORECASE,
 )
-_VALID_TIMER_UNITS = frozenset({"second", "seconds", "sec", "minute", "minutes", "min", "hour", "hours", "hr", "hrs"})
+_VALID_TIMER_UNITS = frozenset(
+    {"second", "seconds", "sec", "minute", "minutes", "min", "hour", "hours", "hr", "hrs"}
+)
 _MUSIC_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
 
 _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -117,21 +158,22 @@ def _resolve_phone_target(
     db: AssistantDB | None,
 ) -> tuple[str, str | None]:
     clean = target.strip()
-    if _PHONE_RE.match(clean):
+    if _PHONE_RE.match(clean) and is_valid_phone_digits(clean):
         return clean, _clean_phone(clean)
     if db is not None:
         contact = db.find_contact(clean)
         if contact is not None:
-            return str(contact["name"]), _clean_phone(str(contact["phone"]))
+            cleaned = _clean_phone(str(contact["phone"]))
+            if is_valid_phone_digits(cleaned):
+                return str(contact["name"]), cleaned
     return clean, None
 
 
 def _try_parse_llm_actions(raw: str) -> list[dict[str, Any]]:
     text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 2 and lines[-1].strip() == "```":
-            text = "\n".join(lines[1:-1]).strip()
+    fence_match = _CODE_FENCE_RE.match(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
     if not (text.startswith(("{", "[")) and text.endswith(("}", "]"))):
         return []
     try:
@@ -140,7 +182,11 @@ def _try_parse_llm_actions(raw: str) -> list[dict[str, Any]]:
         return []
     if isinstance(parsed, dict):
         if isinstance(parsed.get("actions"), list):
-            return [a for a in parsed["actions"] if isinstance(a, dict) and isinstance(a.get("action"), str)]
+            return [
+                a
+                for a in parsed["actions"]
+                if isinstance(a, dict) and isinstance(a.get("action"), str)
+            ]
         if isinstance(parsed.get("action"), str):
             return [parsed]
     if isinstance(parsed, list):
@@ -165,6 +211,25 @@ class ActionRouter:
         self._brain = brain
         self._memory_turns = memory_turns
         self._music_dir = Path(music_dir) if music_dir else None
+        self._confirm_lock = threading.Lock()
+        self._pending_confirmations: dict[str, list[dict[str, Any]]] = {}
+
+    def update_llm(self, *, brain: BrainProtocol | None, memory_turns: int) -> None:
+        """Hot-swap the LLM brain and memory turn window safely at runtime."""
+        with self._confirm_lock:
+            self._brain = brain
+            self._memory_turns = max(0, memory_turns)
+
+    def _store_pending_confirmation(self, session_id: str, actions: list[dict[str, Any]]) -> None:
+        with self._confirm_lock:
+            if len(self._pending_confirmations) >= 100:
+                oldest = next(iter(self._pending_confirmations))
+                self._pending_confirmations.pop(oldest, None)
+            self._pending_confirmations[session_id] = actions
+
+    def _pop_pending_confirmation(self, session_id: str) -> list[dict[str, Any]] | None:
+        with self._confirm_lock:
+            return self._pending_confirmations.pop(session_id, None)
 
     def resolve(
         self,
@@ -178,7 +243,22 @@ class ActionRouter:
         if not cleaned:
             return TurnResolution(command="unmatched", reply=UNMATCHED_REPLY)
 
-        fast = self._try_fast_action(cleaned)
+        pending = self._pop_pending_confirmation(session_id)
+        if pending is not None:
+            if _CONFIRM_YES_RE.match(cleaned):
+                confirmed_actions = [{**item, "_confirmed": True} for item in pending]
+                return self._validate_and_execute_actions(
+                    confirmed_actions,
+                    user_text=cleaned,
+                    session_id=session_id,
+                    language_mode=language_mode,
+                )
+            if _CONFIRM_NO_RE.match(cleaned):
+                cancel_res = TurnResolution(command="clarify", reply="Okay, cancelled.")
+                self._record_memory(session_id, cleaned, cancel_res.reply)
+                return cancel_res
+
+        fast = self._try_fast_action(cleaned, session_id=session_id, language_mode=language_mode)
         if fast is not None:
             self._record_memory(session_id, cleaned, fast.reply)
             return fast
@@ -189,22 +269,144 @@ class ActionRouter:
             self._record_memory(session_id, cleaned, reply)
             return TurnResolution(command=cmd_name, reply=reply)
 
-        if self._brain is not None:
-            res = self._resolve_with_brain(cleaned, session_id, language_mode=language_mode)
+        with self._confirm_lock:
+            brain = self._brain
+            memory_turns = self._memory_turns
+
+        if brain is not None:
+            res = self._resolve_with_brain(
+                cleaned,
+                session_id,
+                language_mode=language_mode,
+                brain_override=brain,
+                memory_turns_override=memory_turns,
+            )
             if res is not None:
-                self._record_memory(session_id, cleaned, res.reply)
                 return res
 
         return TurnResolution(command="unmatched", reply=UNMATCHED_REPLY)
 
     def _build_live_context(self, language_mode: str = "auto") -> str:
         now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
-        lang_hint = f"Language mode: {language_mode} (allowed: English, Tamil, Thanglish)"
+        mode = language_mode.strip().lower()
+        if mode == "english":
+            lang_hint = "Language mode: english — respond strictly in English."
+        elif mode == "tamil":
+            lang_hint = "Language mode: tamil — respond in Tamil script (தமிழ்)."
+        elif mode == "thanglish":
+            lang_hint = (
+                "Language mode: thanglish — respond in Thanglish "
+                "(Tamil written using English letters)."
+            )
+        else:
+            lang_hint = (
+                "Language mode: auto (allowed: English, Tamil, Thanglish; "
+                "match the user's language)."
+            )
         if self._db is None:
             return f"Local time: {now_str}; {lang_hint}"
         contacts = [str(c["name"]) for c in self._db.list_contacts()[:20]]
         contacts_str = ", ".join(contacts) if contacts else "none"
-        return f"Local time: {now_str}; {lang_hint}; Saved contacts: {contacts_str}"
+        first_tokens: dict[str, list[str]] = {}
+        for name in contacts:
+            tok = name.split()[0].lower() if name.split() else ""
+            if tok:
+                first_tokens.setdefault(tok, []).append(name)
+        ambiguous = [
+            f"{tok} ({', '.join(names)})"
+            for tok, names in first_tokens.items()
+            if len(names) > 1
+        ]
+        amb_str = f"; Ambiguous contacts: {'; '.join(ambiguous)}" if ambiguous else ""
+        return f"Local time: {now_str}; {lang_hint}; Saved contacts: {contacts_str}{amb_str}"
+
+    @staticmethod
+    def _deduplicate_actions(actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        deduped: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in actions[:MAX_ACTIONS_PER_TURN]:
+            key = json.dumps(item, sort_keys=True, default=str)
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+        return deduped
+
+    def _validate_and_execute_actions(
+        self,
+        actions: list[dict[str, Any]],
+        *,
+        user_text: str,
+        session_id: str,
+        language_mode: str = "auto",
+        memory_turns_override: int | None = None,
+    ) -> TurnResolution:
+        unique_actions = self._deduplicate_actions(actions)
+        validated_payloads: list[dict[str, Any]] = []
+        for item in unique_actions:
+            verdict = validate_action_payload(item, db=self._db)
+            if not verdict.valid or verdict.payload is None:
+                reply = verdict.clarification or UNMATCHED_REPLY
+                if verdict.requires_confirmation:
+                    self._store_pending_confirmation(session_id, unique_actions)
+                self._record_memory(
+                    session_id,
+                    user_text,
+                    reply,
+                    memory_turns_override=memory_turns_override,
+                )
+                return TurnResolution(command="clarify", reply=reply)
+            validated_payloads.append(verdict.payload)
+
+        results: list[TurnResolution] = []
+        for item in validated_payloads:
+            act_name = str(item.get("action") or "action")
+            try:
+                res_item = self._execute_dynamic_action(item, language_mode=language_mode)
+                results.append(res_item)
+                if self._db is not None:
+                    with contextlib.suppress(Exception):
+                        self._db.add_audit_log(
+                            "action",
+                            f"action:{act_name}",
+                            status="ok" if res_item.action else "warn",
+                            detail=res_item.reply[:200],
+                        )
+            except Exception as exc:
+                logger.warning("dynamic_action_failed", action=act_name, error=str(exc))
+                if self._db is not None:
+                    with contextlib.suppress(Exception):
+                        self._db.add_audit_log(
+                            "action",
+                            f"action:{act_name}",
+                            status="error",
+                            detail=str(exc)[:200],
+                        )
+                results.append(
+                    TurnResolution(
+                        command=str(item.get("action") or "error"),
+                        reply=f"Could not complete {item.get('action') or 'action'}.",
+                    )
+                )
+
+        combined_reply = ". ".join(r.reply for r in results if r.reply)
+        all_actions = [r.action for r in results if r.action is not None]
+        action_summary = ", ".join(
+            f"{r.command}:{'ok' if r.action else 'text'}" for r in results
+        )
+        self._record_memory(
+            session_id,
+            user_text,
+            combined_reply,
+            action_summary=action_summary,
+            memory_turns_override=memory_turns_override,
+        )
+        return TurnResolution(
+            command=results[0].command,
+            reply=combined_reply,
+            action=all_actions[0] if all_actions else None,
+            actions=all_actions or None,
+        )
 
     def _resolve_with_brain(
         self,
@@ -212,16 +414,28 @@ class ActionRouter:
         session_id: str,
         *,
         language_mode: str = "auto",
+        brain_override: BrainProtocol | None = None,
+        memory_turns_override: int | None = None,
     ) -> TurnResolution | None:
-        if self._brain is None:
+        if brain_override is not None:
+            brain: BrainProtocol | None = brain_override
+        else:
+            with self._confirm_lock:
+                brain = self._brain
+        if brain is None:
             return None
+        if memory_turns_override is not None:
+            turns = memory_turns_override
+        else:
+            with self._confirm_lock:
+                turns = self._memory_turns
         history = (
-            self._db.get_recent_memory(session_id, limit=self._memory_turns * 2)
-            if self._db is not None and self._memory_turns > 0
+            self._db.get_recent_memory(session_id, limit=turns * 2)
+            if self._db is not None and turns > 0
             else []
         )
         try:
-            raw_reply = self._brain.generate(
+            raw_reply = brain.generate(
                 text,
                 history=history,
                 context=self._build_live_context(language_mode),
@@ -233,36 +447,58 @@ class ActionRouter:
             return None
         actions = _try_parse_llm_actions(raw_reply)
         if not actions:
+            self._record_memory(
+                session_id,
+                text,
+                raw_reply,
+                memory_turns_override=turns,
+            )
             return TurnResolution(command="ai_brain", reply=raw_reply)
-        results = [self._execute_dynamic_action(item) for item in actions]
-        combined_reply = ". ".join(r.reply for r in results if r.reply)
-        all_actions = [r.action for r in results if r.action is not None]
-        return TurnResolution(
-            command=results[0].command,
-            reply=combined_reply,
-            action=all_actions[0] if all_actions else None,
-            actions=all_actions or None,
+
+        return self._validate_and_execute_actions(
+            actions,
+            user_text=text,
+            session_id=session_id,
+            language_mode=language_mode,
+            memory_turns_override=turns,
         )
 
-    def _record_memory(self, session_id: str, user_text: str, reply: str) -> None:
-        if self._db is None or self._memory_turns <= 0:
+    def _record_memory(
+        self,
+        session_id: str,
+        user_text: str,
+        reply: str,
+        *,
+        action_summary: str = "",
+        memory_turns_override: int | None = None,
+    ) -> None:
+        if memory_turns_override is not None:
+            turns = memory_turns_override
+        else:
+            with self._confirm_lock:
+                turns = self._memory_turns
+        if self._db is None or turns <= 0:
             return
         self._db.append_memory(session_id, "user", user_text)
-        self._db.append_memory(session_id, "assistant", reply)
+        stored_reply = f"{reply} [actions: {action_summary}]" if action_summary else reply
+        self._db.append_memory(session_id, "assistant", stored_reply)
 
-    def _try_fast_action(self, text: str) -> TurnResolution | None:
-        matchers = (
-            self._match_briefing_or_expense,
-            self._match_timer,
-            self._match_reminder,
-            self._match_studio_or_media,
-            self._match_core_patterns,
-        )
-        for matcher in matchers:
-            result = matcher(text)
-            if result is not None:
-                return result
-        return None
+    def _try_fast_action(
+        self,
+        text: str,
+        *,
+        session_id: str = "default",
+        language_mode: str = "auto",
+    ) -> TurnResolution | None:
+        if result := self._match_briefing_or_expense(text, session_id=session_id):
+            return result
+        if result := self._match_timer(text):
+            return result
+        if result := self._match_reminder(text):
+            return result
+        if result := self._match_studio_or_media(text, language_mode=language_mode):
+            return result
+        return self._match_core_patterns(text)
 
     @staticmethod
     def _normalize_expense_text(text: str) -> str:
@@ -278,19 +514,33 @@ class ActionRouter:
             return f"{verb}{rest}"
         return clean
 
-    def _match_briefing_or_expense(self, text: str) -> TurnResolution | None:
+    def _match_briefing_or_expense(
+        self,
+        text: str,
+        *,
+        session_id: str = "default",
+    ) -> TurnResolution | None:
         if _BRIEFING_RE.search(text):
             return self._do_briefing()
         if _EXPENSE_SUM_RE.search(text):
             period = "week" if "week" in text.lower() else "today"
             return self._do_expense_summary(period)
         if match := _EXPENSE_RE.match(self._normalize_expense_text(text)):
-            return self._do_add_expense(float(match.group(1)), match.group(2))
+            return self._do_add_expense(
+                float(match.group(1)),
+                match.group(2),
+                session_id=session_id,
+            )
         return None
 
     def _match_timer(self, text: str) -> TurnResolution | None:
-        if " for " in text.lower():
-            head, _, label = text.rsplit(" for ", 1)
+        parts = _FOR_SPLIT_RE.split(text, maxsplit=1)
+        if len(parts) == 2:
+            # Handle labels containing "for" cleanly by splitting on the last case-insensitive match
+            matches = list(_FOR_SPLIT_RE.finditer(text))
+            last_sep = matches[-1]
+            head = text[: last_sep.start()]
+            label = text[last_sep.end() :]
             match = _TIMER_HEAD_RE.match(head) or _TIMER_FOR_HEAD_RE.match(head)
             if match and match.group(2).lower() in _VALID_TIMER_UNITS:
                 return self._do_set_timer(int(match.group(1)), match.group(2), label)
@@ -300,8 +550,9 @@ class ActionRouter:
         return None
 
     def _match_reminder(self, text: str) -> TurnResolution | None:
-        if " to " in text:
-            rem_head, _, rem_title = text.split(" to ", 1)
+        to_parts = _TO_SPLIT_RE.split(text, maxsplit=1)
+        if len(to_parts) == 2:
+            rem_head, rem_title = to_parts
             if m := _REMIND_AT_HEAD_RE.match(rem_head):
                 return self._do_add_reminder_at(
                     rem_title,
@@ -324,7 +575,12 @@ class ActionRouter:
             return self._do_list_reminders()
         return None
 
-    def _match_studio_or_media(self, text: str) -> TurnResolution | None:
+    def _match_studio_or_media(
+        self,
+        text: str,
+        *,
+        language_mode: str = "auto",
+    ) -> TurnResolution | None:
         if match := _LIST_CREATIONS_RE.search(text):
             return self._do_list_creations(match.group(1))
         for regex, kind in (
@@ -338,9 +594,11 @@ class ActionRouter:
                     if topic.lower().startswith(prefix):
                         topic = topic[len(prefix):].strip()
                         break
-                return self._do_create_studio_item(kind, topic)
+                return self._do_create_studio_item(kind, topic, language_mode=language_mode)
         if match := _PLAY_MUSIC_RE.match(text):
-            return self._do_play_music_phrase(match.group(1))
+            candidate = match.group(1).strip()
+            if not _NON_MUSIC_PLAY_RE.search(candidate):
+                return self._do_play_music_phrase(candidate)
         if match := _NAVIGATE_RE.match(text):
             return self._do_navigate(match.group(1))
         return None
@@ -360,58 +618,77 @@ class ActionRouter:
             return self._do_list_notes()
         return None
 
-    def _execute_dynamic_action(self, payload: dict[str, Any]) -> TurnResolution:
+    def _execute_dynamic_action(
+        self,
+        payload: dict[str, Any],
+        *,
+        language_mode: str = "auto",
+    ) -> TurnResolution:
         action_name = str(payload.get("action", "")).strip().lower()
         custom_reply = str(payload.get("reply") or "").strip()
 
         if action_name in ("whatsapp", "sms"):
             return self._do_message(
                 action_name,
-                str(payload.get("target", "")),
-                str(payload.get("text", "")),
+                str(payload.get("target") or ""),
+                str(payload.get("text") or ""),
                 custom_reply=custom_reply,
             )
         if action_name == "add_reminder":
             delay = payload.get("delay_minutes")
             due_at = payload.get("due_at")
             return self._do_add_reminder(
-                str(payload.get("title", "")),
-                delay_minutes=int(delay) if isinstance(delay, (int, float)) else None,
+                str(payload.get("title") or ""),
+                delay_minutes=(
+                    max(1, int(round(float(delay)))) if isinstance(delay, (int, float)) else None
+                ),
                 due_at_iso=str(due_at) if isinstance(due_at, str) and due_at else None,
             )
 
-        handlers = {
-            "call": lambda: self._do_call(str(payload.get("target", "")), custom_reply=custom_reply),
-            "add_todo": lambda: self._do_add_todo(str(payload.get("title", ""))),
+        handlers: dict[str, Callable[[], TurnResolution]] = {
+            "call": lambda: self._do_call(
+                str(payload.get("target") or ""), custom_reply=custom_reply
+            ),
+            "add_todo": lambda: self._do_add_todo(str(payload.get("title") or "")),
             "list_todos": self._do_list_todos,
-            "complete_todo": lambda: self._do_complete_todo(str(payload.get("title", ""))),
+            "complete_todo": lambda: self._do_complete_todo(str(payload.get("title") or "")),
             "list_reminders": self._do_list_reminders,
-            "add_note": lambda: self._do_add_note(str(payload.get("content", ""))),
+            "add_note": lambda: self._do_add_note(str(payload.get("content") or "")),
             "list_notes": self._do_list_notes,
             "play_music": lambda: self._do_play_music(
-                str(payload.get("query", "")),
-                provider=str(payload.get("provider", "auto")),
+                str(payload.get("query") or ""),
+                provider=str(payload.get("provider") or "auto"),
                 custom_reply=custom_reply,
             ),
             "set_timer": lambda: self._do_set_timer(
-                int(payload.get("seconds", 60)),
+                int(round(float(payload.get("seconds") or 60))),
                 "seconds",
-                str(payload.get("label", "")),
+                str(payload.get("label") or ""),
             ),
             "add_expense": lambda: self._do_add_expense(
-                float(payload.get("amount", 0)),
-                str(payload.get("description", "")),
-                category=str(payload.get("category", "")),
+                float(payload.get("amount") or 0),
+                str(payload.get("description") or ""),
+                category=str(payload.get("category") or ""),
+                currency=str(payload.get("currency") or "INR"),
+                confirmed=bool(payload.get("_confirmed", False)),
             ),
             "expense_summary": lambda: self._do_expense_summary(
-                str(payload.get("period", "today")),
+                str(payload.get("period") or "today"),
             ),
             "briefing": self._do_briefing,
-            "navigate": lambda: self._do_navigate(str(payload.get("destination", ""))),
-            "write_story": lambda: self._do_create_studio_item("story", str(payload.get("topic", ""))),
-            "write_song": lambda: self._do_create_studio_item("song", str(payload.get("topic", ""))),
-            "create_idea": lambda: self._do_create_studio_item("idea", str(payload.get("topic", ""))),
-            "list_creations": lambda: self._do_list_creations(str(payload.get("kind", "story"))),
+            "navigate": lambda: self._do_navigate(str(payload.get("destination") or "")),
+            "write_story": lambda: self._do_create_studio_item(
+                "story", str(payload.get("topic") or ""), language_mode=language_mode
+            ),
+            "write_song": lambda: self._do_create_studio_item(
+                "song", str(payload.get("topic") or ""), language_mode=language_mode
+            ),
+            "create_idea": lambda: self._do_create_studio_item(
+                "idea", str(payload.get("topic") or ""), language_mode=language_mode
+            ),
+            "list_creations": lambda: self._do_list_creations(
+                str(payload.get("kind") or "story")
+            ),
         }
         handler = handlers.get(action_name)
         if handler is not None:
@@ -427,6 +704,9 @@ class ActionRouter:
         return amount * 60 if unit.lower().startswith("h") else amount
 
     def _do_call(self, target: str, *, custom_reply: str = "") -> TurnResolution:
+        err = check_contact_target(target, self._db)
+        if err:
+            return TurnResolution(command="call", reply=err)
         name, phone = _resolve_phone_target(target, self._db)
         if not phone:
             return TurnResolution(
@@ -453,10 +733,16 @@ class ActionRouter:
                 command=channel,
                 reply=f"I could not find a phone number for {name}. Please add them in Contacts.",
             )
+        clean_text = text.strip()
+        if not clean_text:
+            return TurnResolution(
+                command=channel,
+                reply=f"What message would you like to send to {name}?",
+            )
         return TurnResolution(
             command=channel,
             reply=custom_reply or f"Opening {channel} for {name}",
-            action={"type": channel, "target": name, "phone": phone, "text": text},
+            action={"type": channel, "target": name, "phone": phone, "text": clean_text},
         )
 
     def _do_add_todo(self, title: str) -> TurnResolution:
@@ -507,13 +793,19 @@ class ActionRouter:
             return TurnResolution(command="add_reminder", reply="What should I remind you about?")
         if due_at_iso:
             due_at = due_at_iso
+        elif delay_minutes is not None and delay_minutes > 0:
+            due_at = (datetime.now(UTC) + timedelta(minutes=delay_minutes)).isoformat(
+                timespec="seconds"
+            )
         else:
-            mins = max(1, delay_minutes or 15)
-            due_at = (datetime.now(UTC) + timedelta(minutes=mins)).isoformat(timespec="seconds")
+            return TurnResolution(
+                command="add_reminder",
+                reply=f"When should I remind you about {title.strip()}?",
+            )
         reminder = self._db.add_reminder(title, due_at)
         reply = (
             f"Reminder set for {delay_minutes} minutes: {reminder['title']}"
-            if delay_minutes
+            if delay_minutes and not due_at_iso
             else f"Reminder set: {reminder['title']}"
         )
         return TurnResolution(
@@ -596,10 +888,20 @@ class ActionRouter:
         provider: str = "auto",
         custom_reply: str = "",
     ) -> TurnResolution:
+        clean_provider = provider.strip().lower() or "auto"
+        if clean_provider not in VALID_MUSIC_PROVIDERS and clean_provider != "server":
+            return TurnResolution(
+                command="play_music",
+                reply=(
+                    "Unsupported music provider. "
+                    "Choose spotify, youtube_music, youtube, or auto."
+                ),
+            )
         clean_query = query.strip() or "top hits"
-        if provider == "auto":
+        if clean_provider == "auto":
             local_track = self._find_local_track(clean_query)
             if local_track is not None:
+                encoded_name = urllib.parse.quote(local_track.name, safe="")
                 return TurnResolution(
                     command="play_music",
                     reply=custom_reply or f"Playing {local_track.stem}",
@@ -607,17 +909,17 @@ class ActionRouter:
                         "type": "play_music",
                         "provider": "server",
                         "query": local_track.stem,
-                        "stream_path": f"/api/v1/music/stream/{local_track.name}",
+                        "stream_path": f"/api/v1/music/stream/{encoded_name}",
                     },
                 )
-            provider = "youtube_music"
+            clean_provider = "youtube_music"
 
         return TurnResolution(
             command="play_music",
             reply=custom_reply or f"Playing {clean_query}",
             action={
                 "type": "play_music",
-                "provider": provider,
+                "provider": clean_provider,
                 "query": clean_query,
             },
         )
@@ -631,17 +933,34 @@ class ActionRouter:
         *,
         tomorrow: bool = False,
     ) -> TurnResolution:
-        resolved_hour = hour % 24
+        if minute < 0 or minute > 59:
+            return TurnResolution(
+                command="add_reminder",
+                reply="Please specify valid minutes between 0 and 59.",
+            )
         if meridiem:
+            if hour < 1 or hour > 12:
+                return TurnResolution(
+                    command="add_reminder",
+                    reply="Please specify an hour between 1 and 12 with AM or PM.",
+                )
             mer = meridiem.lower()
+            resolved_hour = hour
             if mer == "pm" and resolved_hour < 12:
                 resolved_hour += 12
             elif mer == "am" and resolved_hour == 12:
                 resolved_hour = 0
+        else:
+            if hour < 0 or hour > 23:
+                return TurnResolution(
+                    command="add_reminder",
+                    reply="Please specify a valid hour between 0 and 23.",
+                )
+            resolved_hour = hour
         now_local = datetime.now().astimezone()
         target = now_local.replace(
             hour=resolved_hour,
-            minute=min(59, minute),
+            minute=minute,
             second=0,
             microsecond=0,
         )
@@ -649,6 +968,8 @@ class ActionRouter:
             target += timedelta(days=1)
         due_iso = target.astimezone(UTC).isoformat(timespec="seconds")
         res = self._do_add_reminder(title, due_at_iso=due_iso)
+        if res.action is None:
+            return res
         return TurnResolution(
             command=res.command,
             reply=f"Reminder set for {target.strftime('%I:%M %p')}: {title.strip()}",
@@ -665,8 +986,18 @@ class ActionRouter:
         return 1
 
     def _do_set_timer(self, amount: int, unit: str, label: str) -> TurnResolution:
+        if amount <= 0:
+            return TurnResolution(
+                command="set_timer",
+                reply="Please specify a valid timer duration between 1 second and 24 hours.",
+            )
         multiplier = self._unit_seconds_multiplier(unit)
-        seconds = max(1, amount * multiplier)
+        seconds = amount * multiplier
+        if seconds > 86400:
+            return TurnResolution(
+                command="set_timer",
+                reply="Please specify a valid timer duration between 1 second and 24 hours.",
+            )
         clean_label = label.strip() or "Timer"
         return TurnResolution(
             command="set_timer",
@@ -678,7 +1009,7 @@ class ActionRouter:
     def _infer_category(description: str) -> str:
         lower = description.lower()
         for category, words in _CATEGORY_KEYWORDS.items():
-            if any(word in lower for word in words):
+            if any(re.search(rf"\b{re.escape(word)}\b", lower) for word in words):
                 return category
         return "General"
 
@@ -688,26 +1019,66 @@ class ActionRouter:
         description: str,
         *,
         category: str = "",
+        currency: str = "INR",
+        confirmed: bool = False,
+        session_id: str | None = None,
     ) -> TurnResolution:
-        if amount <= 0 or self._db is None:
+        if (
+            not math.isfinite(amount)
+            or amount <= 0
+            or amount > MAX_EXPENSE_AMOUNT
+            or self._db is None
+        ):
             return TurnResolution(command="add_expense", reply="Please say a valid expense amount.")
         chosen_cat = category.strip() or self._infer_category(description)
+        clean_currency = currency.strip().upper() or "INR"
+        if amount >= LARGE_EXPENSE_CONFIRM_THRESHOLD and not confirmed:
+            if session_id is not None:
+                self._store_pending_confirmation(
+                    session_id,
+                    [
+                        {
+                            "action": "add_expense",
+                            "amount": amount,
+                            "currency": clean_currency,
+                            "category": chosen_cat,
+                            "description": description.strip(),
+                        }
+                    ],
+                )
+            return TurnResolution(
+                command="clarify",
+                reply=(
+                    f"That is a large expense ({clean_currency} {amount:g}). "
+                    "Please say yes to confirm logging it."
+                ),
+            )
         item = self._db.add_expense(amount, description, category=chosen_cat)
         return TurnResolution(
             command="add_expense",
-            reply=f"Logged {item['amount']} for {item['description']} under {item['category']}",
-            action={"type": "expense_updated", "expense": item},
+            reply=(
+                f"Logged {clean_currency} {item['amount']} for {item['description']} "
+                f"under {item['category']}"
+            ),
+            action={"type": "expense_updated", "expense": {**item, "currency": clean_currency}},
         )
 
     def _do_expense_summary(self, period: str = "today") -> TurnResolution:
         if self._db is None:
             return TurnResolution(command="expense_summary", reply="No expenses recorded yet.")
-        now = datetime.now(UTC)
-        if period == "week":
-            since = (now - timedelta(days=7)).isoformat(timespec="seconds")
+        clean_period = period.strip().lower()
+        if clean_period not in ("today", "week"):
+            return TurnResolution(
+                command="expense_summary",
+                reply="Please specify whether you want expenses for today or this week.",
+            )
+        now_local = datetime.now().astimezone()
+        if clean_period == "week":
+            since = (now_local - timedelta(days=7)).astimezone(UTC).isoformat(timespec="seconds")
             label = "this week"
         else:
-            since = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+            local_midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+            since = local_midnight.astimezone(UTC).isoformat(timespec="seconds")
             label = "today"
         total = self._db.sum_expenses_since(since)
         return TurnResolution(
@@ -716,20 +1087,28 @@ class ActionRouter:
         )
 
     def _do_briefing(self) -> TurnResolution:
-        now = datetime.now().astimezone()
-        date_str = now.strftime("%A, %B %d")
+        now_local = datetime.now().astimezone()
+        date_str = now_local.strftime("%A, %B %d")
         if self._db is None:
             return TurnResolution(command="briefing", reply=f"Today is {date_str}.")
         todos = self._db.list_todos(include_done=False)
-        reminders = self._db.list_reminders(include_done=False)
-        today_utc = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
-        spent_today = self._db.sum_expenses_since(today_utc)
+        reminders = sorted(
+            self._db.list_reminders(include_done=False),
+            key=lambda r: str(r.get("due_at") or "9999"),
+        )
+        local_midnight_utc = (
+            now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+            .astimezone(UTC)
+            .isoformat(timespec="seconds")
+        )
+        spent_today = self._db.sum_expenses_since(local_midnight_utc)
+        next_event = f" Next reminder: {reminders[0]['title']}." if reminders else ""
         return TurnResolution(
             command="briefing",
             reply=(
                 f"Good day! Today is {date_str}. "
                 f"You have {len(todos)} pending tasks, {len(reminders)} reminders, "
-                f"and {spent_today} spent today."
+                f"and {spent_today} spent today.{next_event}"
             ),
         )
 
@@ -743,7 +1122,13 @@ class ActionRouter:
             action={"type": "navigate", "destination": clean},
         )
 
-    def _do_create_studio_item(self, kind: str, topic: str) -> TurnResolution:
+    def _do_create_studio_item(
+        self,
+        kind: str,
+        topic: str,
+        *,
+        language_mode: str = "auto",
+    ) -> TurnResolution:
         clean_topic = topic.strip().lstrip(":- ") or "something inspiring"
         prompts = {
             "story": (
@@ -775,9 +1160,17 @@ class ActionRouter:
         }
 
         content = fallbacks[kind]
-        if self._brain is not None:
+        with self._confirm_lock:
+            brain = self._brain
+        if brain is not None:
             try:
-                generated = self._brain.generate(prompts[kind])
+                generated = brain.generate(
+                    prompts[kind],
+                    context=(
+                        f"Respond in plain spoken text only (no JSON, no markdown). "
+                        f"Language mode: {language_mode}"
+                    ),
+                )
                 if generated and not _try_parse_llm_actions(generated):
                     content = generated
             except Exception as exc:
@@ -794,22 +1187,32 @@ class ActionRouter:
         )
 
     @staticmethod
-    def _normalize_creation_kind(raw_kind: str) -> str:
-        lower = raw_kind.lower()
-        if "stor" in lower:
+    def _normalize_creation_kind(raw_kind: str) -> str | None:
+        lower = raw_kind.strip().lower()
+        if lower in ("story", "stories"):
             return "story"
-        if "song" in lower or "lyric" in lower:
+        if lower in ("song", "songs", "lyric", "lyrics"):
             return "song"
-        return "idea"
+        if lower in ("idea", "ideas"):
+            return "idea"
+        return None
 
     def _do_list_creations(self, raw_kind: str) -> TurnResolution:
         kind = self._normalize_creation_kind(raw_kind)
+        if kind is None:
+            return TurnResolution(
+                command="list_creations",
+                reply="Specify whether you want to list stories, songs, or ideas.",
+            )
         plural = {"story": "stories", "song": "songs", "idea": "ideas"}[kind]
         if self._db is None:
             return TurnResolution(command=f"list_{plural}", reply=f"No saved {plural} yet.")
         items = self._db.list_creations(kind=kind, limit=5)
         if not items:
-            return TurnResolution(command=f"list_{plural}", reply=f"You have no saved {plural} yet.")
+            return TurnResolution(
+                command=f"list_{plural}",
+                reply=f"You have no saved {plural} yet.",
+            )
         titles = ", ".join(str(item["title"]) for item in items)
         return TurnResolution(
             command=f"list_{plural}",
