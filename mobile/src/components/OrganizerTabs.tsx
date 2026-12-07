@@ -1,5 +1,5 @@
 import React from "react";
-import { FlatList, Pressable, Text, TextInput, View } from "react-native";
+import { FlatList, Pressable, Share, Text, TextInput, View } from "react-native";
 
 import { styles } from "../styles";
 import type {
@@ -302,6 +302,14 @@ export function LogsTab(
 ) {
   const entries = props.source === "app" ? props.appLogs : props.serverLogs;
 
+  function handleExportLogs() {
+    if (entries.length === 0) return;
+    const text = entries
+      .map((item) => `[${item.time}] [${item.level.toUpperCase()}] ${item.event}: ${item.detail}`)
+      .join("\n");
+    void Share.share({ message: text });
+  }
+
   return (
     <View style={styles.tabBody}>
       <View style={styles.inlineRow}>
@@ -320,6 +328,13 @@ export function LogsTab(
           );
         })}
         <View style={{ flex: 1 }} />
+        <Pressable
+          style={[styles.settingsBtn, entries.length === 0 && styles.micBusy]}
+          onPress={handleExportLogs}
+          disabled={entries.length === 0}
+        >
+          <Text style={styles.settingsBtnText}>Share</Text>
+        </Pressable>
         {props.source === "server" ? (
           <Pressable
             style={[styles.settingsBtn, props.loading && styles.micBusy]}

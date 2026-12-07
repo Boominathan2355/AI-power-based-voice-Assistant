@@ -1,14 +1,66 @@
 import { Audio, AVPlaybackStatus } from "expo-av";
 import * as FileSystem from "expo-file-system";
 
+let activePlaybackStop: (() => void) | null = null;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    );
+  });
+}
+
 export async function requestMicPermission(): Promise<boolean> {
-  const { granted } = await Audio.requestPermissionsAsync();
-  return granted;
+  const existing = await withTimeout(
+    Audio.getPermissionsAsync(),
+    5000,
+    "Microphone permission check"
+  );
+  if (existing.granted) {
+    return true;
+  }
+  const requested = await withTimeout(
+    Audio.requestPermissionsAsync(),
+    10000,
+    "Microphone permission prompt"
+  );
+  return requested.granted;
 }
 
 export interface StartedRecording {
   recording: Audio.Recording;
   isStreamableAac: boolean;
+}
+
+async function prepareAndStartRecording(
+  options: Audio.RecordingOptions,
+  onStatus?: (status: Audio.RecordingStatus) => void,
+  intervalMs?: number
+): Promise<Audio.Recording> {
+  const recording = new Audio.Recording();
+  if (onStatus) {
+    recording.setOnRecordingStatusUpdate(onStatus);
+    if (intervalMs) {
+      recording.setProgressUpdateInterval(intervalMs);
+    }
+  }
+  try {
+    await withTimeout(recording.prepareToRecordAsync(options), 5000, "Microphone prepare");
+    await withTimeout(recording.startAsync(), 5000, "Microphone start");
+    return recording;
+  } catch (err) {
+    await recording.stopAndUnloadAsync().catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function startRecording(
@@ -17,6 +69,8 @@ export async function startRecording(
   await Audio.setAudioModeAsync({
     allowsRecordingIOS: true,
     playsInSilentModeIOS: true,
+    shouldDuckAndroid: true,
+    playThroughEarpieceAndroid: false,
   });
 
   const onStatus = onMetering
@@ -43,18 +97,14 @@ export async function startRecording(
   };
 
   try {
-    const { recording } = await Audio.Recording.createAsync(aacOptions, onStatus, intervalMs);
+    const recording = await prepareAndStartRecording(aacOptions, onStatus, intervalMs);
     return { recording, isStreamableAac: true };
   } catch {
     const fallbackOptions: Audio.RecordingOptions = {
       ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
       isMeteringEnabled: true,
     };
-    const { recording } = await Audio.Recording.createAsync(
-      fallbackOptions,
-      onStatus,
-      intervalMs
-    );
+    const recording = await prepareAndStartRecording(fallbackOptions, onStatus, intervalMs);
     return { recording, isStreamableAac: false };
   }
 }
@@ -112,12 +162,16 @@ export async function playBase64Wav(audioBase64: string): Promise<void> {
       if (settled) return;
       settled = true;
       clearTimeout(safetyTimer);
+      if (activePlaybackStop === finish) {
+        activePlaybackStop = null;
+      }
       if (soundRef) {
         void soundRef.unloadAsync().catch(() => undefined);
       }
       void FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
       resolve();
     };
+    activePlaybackStop = finish;
 
     const safetyTimer = setTimeout(finish, 15000);
     const onStatus = (status: AVPlaybackStatus) => {
@@ -146,4 +200,70 @@ export async function playBase64Wav(audioBase64: string): Promise<void> {
         }
       });
   });
+}
+
+export async function stopPlayback(): Promise<void> {
+  const stop = activePlaybackStop;
+  activePlaybackStop = null;
+  stop?.();
+}
+
+export interface AudioChunkQueue {
+  enqueue: (audioBase64: string) => void;
+  waitUntilDrained: () => Promise<void>;
+  stopAll: () => void;
+}
+
+export function createAudioChunkQueue(): AudioChunkQueue {
+  const queue: string[] = [];
+  let running = false;
+  let stopped = false;
+  let drainResolvers: Array<() => void> = [];
+
+  const notifyDrain = () => {
+    const pending = drainResolvers;
+    drainResolvers = [];
+    for (const resolve of pending) {
+      resolve();
+    }
+  };
+
+  const pump = async () => {
+    if (running) return;
+    running = true;
+    try {
+      while (!stopped && queue.length > 0) {
+        const nextB64 = queue.shift();
+        if (nextB64) {
+          await playBase64Wav(nextB64).catch(() => undefined);
+        }
+      }
+    } finally {
+      running = false;
+      if (stopped || queue.length === 0) {
+        notifyDrain();
+      }
+    }
+  };
+
+  return {
+    enqueue(audioBase64: string) {
+      if (stopped || !audioBase64) return;
+      queue.push(audioBase64);
+      void pump();
+    },
+    waitUntilDrained() {
+      if (stopped || (!running && queue.length === 0)) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        drainResolvers.push(resolve);
+      });
+    },
+    stopAll() {
+      stopped = true;
+      queue.length = 0;
+      notifyDrain();
+    },
+  };
 }

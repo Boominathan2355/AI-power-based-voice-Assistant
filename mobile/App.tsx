@@ -12,16 +12,14 @@ import {
   View,
 } from "react-native";
 
-import {
-  ContactsTab,
-  ExpensesTab,
-  LogsTab,
-  RemindersTab,
-  StudioTab,
-  TodosTab,
-} from "./src/components/OrganizerTabs";
+import { HudDrawer } from "./src/components/HudDrawer";
 import { SettingsModal } from "./src/components/SettingsModal";
-import { VoiceState, VoiceTab } from "./src/components/VoiceTab";
+import {
+  type HudModuleKey,
+  type ThinkingStepItem,
+  type VoiceState,
+  VoiceTab,
+} from "./src/components/VoiceTab";
 import { executeDeviceActions } from "./src/services/actionExecutor";
 import {
   checkHealth,
@@ -46,10 +44,13 @@ import {
   upsertContact,
 } from "./src/services/assistantApi";
 import {
+  type AudioChunkQueue,
+  createAudioChunkQueue,
   playBase64Wav,
   readRecordingChunk,
   requestMicPermission,
   startRecording,
+  stopPlayback,
   stopRecording,
 } from "./src/services/audioService";
 import {
@@ -58,9 +59,9 @@ import {
   scheduleTimerNotification,
 } from "./src/services/notificationService";
 import {
-  openWsStreamingSession,
-  sendTurnViaWebSocket,
-  type WsStreamingSession,
+  createPersistentWsClient,
+  type PersistentWsClient,
+  type WsTurnCallbacks,
 } from "./src/services/wsVoiceClient";
 import {
   DEFAULT_ASSISTANT_NAME,
@@ -70,35 +71,27 @@ import {
   saveSettings,
 } from "./src/storage/settingsStorage";
 import { styles } from "./src/styles";
-import {
-  ALLOWED_LANGUAGE_MODES,
-  type ContactItem,
-  type ConversationEntry,
-  type CreationItem,
-  type ExpenseItem,
-  type LanguageMode,
-  type LogEntry,
-  type ReminderItem,
-  type ServerSettings,
-  type TodoItem,
+import type {
+  ContactItem,
+  ConversationEntry,
+  CreationItem,
+  ExpenseItem,
+  LogEntry,
+  ReminderItem,
+  ServerSettings,
+  TodoItem,
 } from "./src/types";
 
-type TabName = "voice" | "tasks" | "expenses" | "studio" | "more";
 const SESSION_ID = "mobile-default";
 const MAX_APP_LOGS = 120;
-const TABS: { key: TabName; label: string; icon: string }[] = [
-  { key: "voice", label: "Voice", icon: "🎙" },
-  { key: "tasks", label: "Tasks", icon: "✓" },
-  { key: "expenses", label: "Spend", icon: "₹" },
-  { key: "studio", label: "Studio", icon: "✦" },
-  { key: "more", label: "More", icon: "☰" },
-];
 const HEALTH_CHECK_INTERVAL_MS = 25 * 60 * 1000;
+const CHUNK_INTERVAL_MS = 150;
+const SILENCE_VAD_MS = 500;
 
 function getStatusLabel(connected: boolean | null): string {
-  if (connected === true) return "Online";
-  if (connected === false) return "Offline";
-  return "Unchecked";
+  if (connected === true) return "ONLINE";
+  if (connected === false) return "OFFLINE";
+  return "INIT";
 }
 
 function getStatusPillStyle(connected: boolean | null) {
@@ -128,37 +121,36 @@ function TimerBanner(props: Readonly<{ label: string; remaining: number; onCance
   return (
     <View style={styles.timerBanner}>
       <Text style={styles.timerText}>
-        {props.label}: {mins}:{secs}
+        TIMER // {props.label} · {mins}:{secs}
       </Text>
       <Pressable onPress={props.onCancel}>
-        <Text style={styles.deleteText}>Cancel</Text>
+        <Text style={styles.timerCancel}>ABORT</Text>
       </Pressable>
     </View>
   );
 }
 
 export default function App() {
-  const [tab, setTab] = useState<TabName>("voice");
   const [settings, setSettings] = useState<ServerSettings>(DEFAULT_SETTINGS);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [activeModule, setActiveModule] = useState<HudModuleKey | null>(null);
   const [draftName, setDraftName] = useState(DEFAULT_SETTINGS.assistantName);
   const [draftUrl, setDraftUrl] = useState(DEFAULT_SETTINGS.serverUrl);
   const [draftKey, setDraftKey] = useState(DEFAULT_SETTINGS.apiKey);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [clearingMemory, setClearingMemory] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [organizerBusy, setOrganizerBusy] = useState(false);
 
   const [connected, setConnected] = useState<boolean | null>(null);
-  const [allowedLanguages, setAllowedLanguages] = useState<readonly LanguageMode[]>(
-    ALLOWED_LANGUAGE_MODES
-  );
+  const [wsConnected, setWsConnected] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
-  const [liveMode, setLiveMode] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [liveTranscript, setLiveTranscript] = useState<string | null>(null);
   const [liveReply, setLiveReply] = useState<string | null>(null);
   const [speakingText, setSpeakingText] = useState<string | null>(null);
+  const [thinkingSteps, setThinkingSteps] = useState<ThinkingStepItem[]>([]);
+  const [streamBytesSent, setStreamBytesSent] = useState(0);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [history, setHistory] = useState<ConversationEntry[]>([]);
@@ -174,8 +166,6 @@ export default function App() {
   const [contacts, setContacts] = useState<ContactItem[]>([]);
   const [contactName, setContactName] = useState("");
   const [contactPhone, setContactPhone] = useState("");
-  const [tasksSubTab, setTasksSubTab] = useState<"todos" | "reminders">("todos");
-  const [moreSubTab, setMoreSubTab] = useState<"logs" | "contacts">("logs");
   const [logSource, setLogSource] = useState<"app" | "server">("app");
   const [appLogs, setAppLogs] = useState<LogEntry[]>([]);
   const [serverLogs, setServerLogs] = useState<LogEntry[]>([]);
@@ -189,19 +179,38 @@ export default function App() {
   const recordingRef = useRef<Audio.Recording | null>(null);
   const micStartingRef = useRef(false);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wsSessionRef = useRef<WsStreamingSession | null>(null);
+  const wsClientRef = useRef<PersistentWsClient | null>(null);
+  const activeAudioQueueRef = useRef<AudioChunkQueue | null>(null);
   const streamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const streamOffsetRef = useRef<number>(0);
-  const liveModeRef = useRef(false);
+  const autoLoopRef = useRef(false);
   const speechDetectedRef = useRef(false);
   const silenceSinceRef = useRef<number | null>(null);
   const autoStoppingRef = useRef(false);
   const lastHealthCheckRef = useRef<number>(0);
   const hasActiveTimer = activeTimer !== null;
 
-  useEffect(() => {
-    liveModeRef.current = liveMode;
-  }, [liveMode]);
+  function addAppLog(level: "info" | "warn" | "error", event: string, detail: string): void {
+    const entry: LogEntry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      time: new Date().toLocaleTimeString(),
+      level,
+      event,
+      detail,
+    };
+    setAppLogs((prev) => [entry, ...prev].slice(0, MAX_APP_LOGS));
+  }
+
+  function showFeedback(message: string): void {
+    setErrorMsg(null);
+    setFeedbackMsg(message);
+    if (feedbackTimerRef.current) {
+      clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = setTimeout(() => {
+      setFeedbackMsg(null);
+    }, 2600);
+  }
 
   useEffect(() => {
     void ensureNotificationPermission();
@@ -219,6 +228,26 @@ export default function App() {
       }
     })();
   }, []);
+
+  useEffect(() => {
+    wsClientRef.current?.close();
+    wsClientRef.current = null;
+    setWsConnected(false);
+
+    if (!isConfiguredServerUrl(settings.serverUrl)) {
+      return;
+    }
+    const client = createPersistentWsClient(settings.serverUrl, settings.apiKey);
+    wsClientRef.current = client;
+    void client
+      .connect()
+      .then(() => setWsConnected(true))
+      .catch(() => setWsConnected(false));
+
+    return () => {
+      client.close();
+    };
+  }, [settings.serverUrl, settings.apiKey]);
 
   useEffect(() => {
     if (!isConfiguredServerUrl(settings.serverUrl)) {
@@ -258,40 +287,10 @@ export default function App() {
     return () => clearInterval(id);
   }, [hasActiveTimer]);
 
-  function addAppLog(level: "info" | "warn" | "error", event: string, detail: string): void {
-    const entry: LogEntry = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      time: new Date().toLocaleTimeString(),
-      level,
-      event,
-      detail,
-    };
-    setAppLogs((prev) => [entry, ...prev].slice(0, MAX_APP_LOGS));
-  }
-
-  function showFeedback(message: string): void {
-    setErrorMsg(null);
-    setFeedbackMsg(message);
-    if (feedbackTimerRef.current) {
-      clearTimeout(feedbackTimerRef.current);
-    }
-    feedbackTimerRef.current = setTimeout(() => {
-      setFeedbackMsg(null);
-    }, 2800);
-  }
-
   async function refreshHealth(url: string): Promise<boolean> {
     lastHealthCheckRef.current = Date.now();
     try {
       const health = await checkHealth(url);
-      if (Array.isArray(health.allowed_languages)) {
-        const filtered = ALLOWED_LANGUAGE_MODES.filter((mode) =>
-          health.allowed_languages?.includes(mode)
-        );
-        if (filtered.length > 0) {
-          setAllowedLanguages(filtered);
-        }
-      }
       setConnected(true);
       setErrorMsg(null);
       addAppLog("info", "health_ok", `${url} (${health.assistant_name ?? "ready"})`);
@@ -302,21 +301,6 @@ export default function App() {
       setErrorMsg(msg);
       addAppLog("error", "health_error", `${url}: ${msg}`);
       return false;
-    }
-  }
-
-  async function refreshServerLogs(url: string, key: string): Promise<void> {
-    setLoadingLogs(true);
-    try {
-      const logs = await fetchServerLogs(url, key);
-      setServerLogs(logs);
-      addAppLog("info", "server_logs_fetched", `${logs.length} entries`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to fetch server logs";
-      addAppLog("error", "server_logs_error", msg);
-      setErrorMsg(msg);
-    } finally {
-      setLoadingLogs(false);
     }
   }
 
@@ -339,6 +323,21 @@ export default function App() {
     }
   }
 
+  async function refreshServerLogs(url: string, key: string): Promise<void> {
+    setLoadingLogs(true);
+    try {
+      const logs = await fetchServerLogs(url, key);
+      setServerLogs(logs);
+      addAppLog("info", "server_logs_fetched", `${logs.length} entries`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to fetch server logs";
+      addAppLog("error", "server_logs_error", msg);
+      setErrorMsg(msg);
+    } finally {
+      setLoadingLogs(false);
+    }
+  }
+
   async function handleSaveSettings(): Promise<void> {
     setSavingSettings(true);
     setModalError(null);
@@ -347,7 +346,7 @@ export default function App() {
         assistantName: draftName.trim() || DEFAULT_ASSISTANT_NAME,
         serverUrl: draftUrl.trim() || DEFAULT_SETTINGS.serverUrl,
         apiKey: draftKey.trim(),
-        languageMode: settings.languageMode,
+        languageMode: "auto",
       };
       await saveSettings(next);
       setSettings(next);
@@ -355,9 +354,9 @@ export default function App() {
       if (ok) {
         await refreshOrganizerData(next.serverUrl, next.apiKey);
         setSettingsOpen(false);
-        showFeedback("Settings saved & connected!");
+        showFeedback("Link established & settings saved");
       } else {
-        setModalError("Saved, but server is unreachable (HTTP 502 / offline). Start assistant-api on InstaBox.");
+        setModalError("Saved, but server is unreachable (HTTP 502 / offline).");
       }
     } finally {
       setSavingSettings(false);
@@ -370,8 +369,7 @@ export default function App() {
     try {
       await clearSessionMemory(settings.serverUrl, settings.apiKey, SESSION_ID);
       setHistory([]);
-      showFeedback("Conversation memory cleared");
-      Alert.alert("Memory Cleared", "Conversation history has been reset.");
+      showFeedback("Neural memory wiped");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to clear memory";
       setModalError(msg);
@@ -381,7 +379,10 @@ export default function App() {
     }
   }
 
-  async function applyTurnResult(result: Awaited<ReturnType<typeof sendVoiceTurn>>): Promise<void> {
+  async function applyTurnResult(
+    result: Awaited<ReturnType<typeof sendVoiceTurn>>,
+    alreadyPlayedAudio: boolean
+  ): Promise<void> {
     setConnected(true);
     const entry: ConversationEntry = {
       id: `${Date.now()}`,
@@ -399,7 +400,7 @@ export default function App() {
       `You: "${entry.transcript}" -> Reply: "${result.reply.slice(0, 90)}"`
     );
 
-    if (result.audio_base64) {
+    if (!alreadyPlayedAudio && result.audio_base64) {
       setVoiceState("speaking");
       setSpeakingText(result.reply);
       try {
@@ -431,50 +432,73 @@ export default function App() {
     }
   }
 
-  function startAndroidChunkStreaming(recording: Audio.Recording): void {
-    if (Platform.OS !== "android") return;
+  function buildWsCallbacks(audioQueue: AudioChunkQueue): WsTurnCallbacks {
+    return {
+      onPartialTranscript: (text) => {
+        if (text) setLiveTranscript(text);
+      },
+      onTranscript: (text) => setLiveTranscript(text || "(silence)"),
+      onThinkingStep: (step, detail) => {
+        setThinkingSteps((prev) => [...prev, { step, detail }]);
+      },
+      onReply: ({ reply }) => {
+        setLiveReply(reply);
+      },
+      onAudioChunk: (chunkB64, text) => {
+        setVoiceState("speaking");
+        setSpeakingText((prev) => (prev ? `${prev} ${text}` : text));
+        audioQueue.enqueue(chunkB64);
+      },
+    };
+  }
+
+  function startAndroidChunkStreaming(
+    recording: Audio.Recording,
+    callbacks: WsTurnCallbacks
+  ): void {
+    if (Platform.OS !== "android" || !wsClientRef.current) return;
     const recUri = recording.getURI();
     if (!recUri) return;
 
+    const client = wsClientRef.current;
     streamOffsetRef.current = 0;
-    wsSessionRef.current?.abort();
-    wsSessionRef.current = openWsStreamingSession(
-      {
-        serverUrl: settings.serverUrl,
-        apiKey: settings.apiKey,
+    setStreamBytesSent(0);
+
+    void client
+      .startStream({
         filename: "stream.aac",
         sessionId: SESSION_ID,
-        languageMode: settings.languageMode,
-      },
-      {
-        onPartialTranscript: (text) => {
-          if (text) setLiveTranscript(text);
-        },
-        onTranscript: (text) => setLiveTranscript(text || "(silence)"),
-        onReply: ({ reply }) => setLiveReply(reply),
-      }
-    );
+        languageMode: "auto",
+        callbacks,
+      })
+      .then(() => setWsConnected(true))
+      .catch(() => setWsConnected(false));
 
     let reading = false;
     streamTimerRef.current = setInterval(() => {
-      if (reading || !wsSessionRef.current) return;
+      if (reading || !client.isConnected()) return;
       reading = true;
       void readRecordingChunk(recUri, streamOffsetRef.current)
         .then((chunk) => {
           if (!chunk) return;
           streamOffsetRef.current = chunk.nextOffset;
-          wsSessionRef.current?.sendChunk(chunk.base64);
+          setStreamBytesSent(chunk.nextOffset);
+          client.sendChunk(chunk.base64);
         })
         .catch(() => undefined)
         .finally(() => {
           reading = false;
         });
-    }, 900);
+    }, CHUNK_INTERVAL_MS);
   }
 
   async function beginListening(): Promise<void> {
-    if (micStartingRef.current) return;
+    if (micStartingRef.current) {
+      showFeedback("Microphone is starting...");
+      return;
+    }
     if (!isConfiguredServerUrl(settings.serverUrl)) {
+      addAppLog("warn", "mic_blocked", "Server URL not configured");
       setSettingsOpen(true);
       return;
     }
@@ -482,8 +506,11 @@ export default function App() {
     try {
       const granted = await requestMicPermission();
       if (!granted) {
-        setErrorMsg("Microphone permission is required to record voice.");
-        setLiveMode(false);
+        const permMsg = "Microphone permission is required to record voice.";
+        setErrorMsg(permMsg);
+        addAppLog("error", "mic_perm_denied", permMsg);
+        Alert.alert("Permission Required", permMsg);
+        autoLoopRef.current = false;
         return;
       }
       speechDetectedRef.current = false;
@@ -492,47 +519,50 @@ export default function App() {
       setAudioLevel(0);
       setLiveTranscript(null);
       setLiveReply(null);
+      setSpeakingText(null);
+      setThinkingSteps([]);
+      setStreamBytesSent(0);
       stopChunkStreaming();
 
       if (recordingRef.current) {
-        try {
-          await stopRecording(recordingRef.current);
-        } catch {
-          // Ignore cleanup of stale recording
-        }
+        await stopRecording(recordingRef.current).catch(() => undefined);
         recordingRef.current = null;
       }
 
+      const audioQueue = createAudioChunkQueue();
+      activeAudioQueueRef.current = audioQueue;
+      const callbacks = buildWsCallbacks(audioQueue);
       const started = await startRecording((level01, db) => {
         setAudioLevel(level01);
-        if (!liveModeRef.current || autoStoppingRef.current) return;
+        if (!autoLoopRef.current || autoStoppingRef.current) return;
 
         if (db > -38) {
           speechDetectedRef.current = true;
           silenceSinceRef.current = null;
         } else if (speechDetectedRef.current) {
           silenceSinceRef.current ??= Date.now();
-          if (Date.now() - silenceSinceRef.current >= 1200) {
+          if (Date.now() - silenceSinceRef.current >= SILENCE_VAD_MS) {
             autoStoppingRef.current = true;
             const active = recordingRef.current;
             recordingRef.current = null;
             if (active) {
-              void submitRecordedTurn(active);
+              void submitRecordedTurn(active, audioQueue, callbacks);
             }
           }
         }
       });
+
       recordingRef.current = started.recording;
       if (started.isStreamableAac) {
-        startAndroidChunkStreaming(started.recording);
+        startAndroidChunkStreaming(started.recording, callbacks);
       }
       setVoiceState("recording");
-      addAppLog("info", "mic_started", started.isStreamableAac ? "AAC stream mode" : "Standard mode");
+      addAppLog("info", "mic_started", started.isStreamableAac ? "150ms AAC stream" : "Standard");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to start recording";
       stopChunkStreaming();
-      wsSessionRef.current?.abort();
-      wsSessionRef.current = null;
+      wsClientRef.current?.abortTurn();
+      autoLoopRef.current = false;
       setVoiceState("idle");
       setErrorMsg(msg);
       addAppLog("error", "mic_start_error", msg);
@@ -542,86 +572,94 @@ export default function App() {
     }
   }
 
-  async function submitRecordedTurn(activeRecording: Audio.Recording): Promise<void> {
+  async function executeVoiceTurnTransport(
+    audioUri: string,
+    audioQueue: AudioChunkQueue,
+    callbacks: WsTurnCallbacks
+  ) {
+    const client = wsClientRef.current;
+    try {
+      if (!client) {
+        throw new Error("Persistent WS not initialized");
+      }
+      const tail = await readRecordingChunk(audioUri, streamOffsetRef.current).catch(() => null);
+      if (tail && tail.nextOffset > streamOffsetRef.current && client.isConnected()) {
+        streamOffsetRef.current = tail.nextOffset;
+        client.sendChunk(tail.base64);
+      }
+      const result =
+        streamOffsetRef.current > 0 && client.isConnected()
+          ? await client.finishStream()
+          : await client.sendFileTurn({
+              audioUri,
+              sessionId: SESSION_ID,
+              languageMode: "auto",
+              callbacks,
+            });
+      await audioQueue.waitUntilDrained();
+      setWsConnected(true);
+      addAppLog("info", "voice_ws_ok", "Persistent WS turn completed");
+      return { result, streamedChunksPlayed: true };
+    } catch (wsErr) {
+      audioQueue.stopAll();
+      client?.abortTurn();
+      setWsConnected(false);
+      const wsMsg = wsErr instanceof Error ? wsErr.message : "WS failed";
+      addAppLog("warn", "voice_ws_fallback", `${wsMsg}; HTTP fallback`);
+      const result = await sendVoiceTurn({
+        serverUrl: settings.serverUrl,
+        apiKey: settings.apiKey,
+        audioUri,
+        sessionId: SESSION_ID,
+        languageMode: "auto",
+      });
+      return { result, streamedChunksPlayed: false };
+    }
+  }
+
+  async function submitRecordedTurn(
+    activeRecording: Audio.Recording,
+    audioQueueArg?: AudioChunkQueue,
+    callbacksArg?: WsTurnCallbacks
+  ): Promise<void> {
     stopChunkStreaming();
     setAudioLevel(0);
     setVoiceState("processing");
     let openedExternalApp = false;
-    const activeStream = wsSessionRef.current;
-    wsSessionRef.current = null;
+    const audioQueue = audioQueueArg ?? createAudioChunkQueue();
+    activeAudioQueueRef.current = audioQueue;
+    const callbacks = callbacksArg ?? buildWsCallbacks(audioQueue);
 
     try {
       const audioUri = await stopRecording(activeRecording);
-      let result;
-      try {
-        if (activeStream) {
-          const tail = await readRecordingChunk(audioUri, streamOffsetRef.current).catch(() => null);
-          if (tail) {
-            streamOffsetRef.current = tail.nextOffset;
-            activeStream.sendChunk(tail.base64);
-          }
-          result = await activeStream.finish();
-          addAppLog("info", "voice_ws_stream_ok", "Mid-speech WebSocket stream completed");
-        } else {
-          result = await sendTurnViaWebSocket(
-            {
-              serverUrl: settings.serverUrl,
-              apiKey: settings.apiKey,
-              audioUri,
-              sessionId: SESSION_ID,
-              languageMode: settings.languageMode,
-            },
-            {
-              onTranscript: (text) => setLiveTranscript(text || "(silence)"),
-              onReply: ({ reply }) => setLiveReply(reply),
-            }
-          );
-          addAppLog("info", "voice_ws_ok", "Turn completed over WebSocket");
-        }
-      } catch (wsErr) {
-        activeStream?.abort();
-        const wsMsg = wsErr instanceof Error ? wsErr.message : "WS failed";
-        addAppLog("warn", "voice_ws_fallback", `${wsMsg}; falling back to HTTP`);
-        result = await sendVoiceTurn({
-          serverUrl: settings.serverUrl,
-          apiKey: settings.apiKey,
-          audioUri,
-          sessionId: SESSION_ID,
-          languageMode: settings.languageMode,
-        });
-      }
+      const { result, streamedChunksPlayed } = await executeVoiceTurnTransport(
+        audioUri,
+        audioQueue,
+        callbacks
+      );
+
       setLiveTranscript(null);
       setLiveReply(null);
+      setSpeakingText(null);
+      setThinkingSteps([]);
       const actionsList = resolveActionsList(result);
       openedExternalApp = actionsList.some((a) =>
         ["call", "whatsapp", "sms", "navigate"].includes(a.type)
       );
-      await applyTurnResult(result);
+      await applyTurnResult(result, streamedChunksPlayed);
     } catch (err) {
+      audioQueue.stopAll();
       const msg = err instanceof Error ? err.message : "Voice turn failed";
       setLiveTranscript(null);
       setLiveReply(null);
+      setSpeakingText(null);
+      setThinkingSteps([]);
       setErrorMsg(msg);
       addAppLog("error", "voice_turn_error", msg);
     } finally {
       setVoiceState("idle");
-      if (liveModeRef.current && !openedExternalApp) {
+      if (autoLoopRef.current && !openedExternalApp) {
         void beginListening();
-      }
-    }
-  }
-
-  async function handleToggleLiveMode(): Promise<void> {
-    const next = !liveMode;
-    setLiveMode(next);
-    liveModeRef.current = next;
-    if (next && voiceState === "idle") {
-      await beginListening();
-    } else if (!next && voiceState === "recording") {
-      const active = recordingRef.current;
-      recordingRef.current = null;
-      if (active) {
-        await submitRecordedTurn(active);
       }
     }
   }
@@ -632,6 +670,7 @@ export default function App() {
       return;
     }
     setErrorMsg(null);
+    setThinkingSteps([{ step: "text_tx", detail: `QUERY: "${text.slice(0, 60)}"` }]);
     setVoiceState("processing");
     try {
       const result = await sendTextTurn({
@@ -639,11 +678,13 @@ export default function App() {
         apiKey: settings.apiKey,
         text,
         sessionId: SESSION_ID,
-        languageMode: settings.languageMode,
+        languageMode: "auto",
       });
-      await applyTurnResult(result);
+      setThinkingSteps([]);
+      await applyTurnResult(result, false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Text turn failed";
+      setThinkingSteps([]);
       setErrorMsg(msg);
       addAppLog("error", "text_turn_error", msg);
     } finally {
@@ -652,18 +693,26 @@ export default function App() {
   }
 
   async function handleMicPress(): Promise<void> {
-    if (voiceState === "processing" || voiceState === "speaking") return;
+    if (voiceState === "processing") return;
     setErrorMsg(null);
 
-    if (voiceState === "idle") {
+    if (voiceState === "speaking") {
+      activeAudioQueueRef.current?.stopAll();
+      await stopPlayback();
+      setSpeakingText(null);
+      setVoiceState("idle");
+      autoLoopRef.current = true;
       await beginListening();
       return;
     }
 
-    if (liveModeRef.current) {
-      setLiveMode(false);
-      liveModeRef.current = false;
+    if (voiceState === "idle") {
+      autoLoopRef.current = true;
+      await beginListening();
+      return;
     }
+
+    autoLoopRef.current = false;
     const activeRecording = recordingRef.current;
     recordingRef.current = null;
     if (!activeRecording) {
@@ -687,13 +736,6 @@ export default function App() {
     }
   }
 
-  async function handleSelectLanguage(mode: LanguageMode): Promise<void> {
-    const next: ServerSettings = { ...settings, languageMode: mode };
-    setSettings(next);
-    await saveSettings(next);
-    showFeedback(`Language set to ${mode}`);
-  }
-
   async function runOrganizerAction(
     action: () => Promise<void>,
     errorFallback: string,
@@ -714,248 +756,29 @@ export default function App() {
     }
   }
 
-  function renderTasksTab() {
-    return (
-      <View style={styles.tabBody}>
-        <View style={styles.subTabRow}>
-          {(["todos", "reminders"] as const).map((sub) => {
-            const active = tasksSubTab === sub;
-            return (
-              <Pressable
-                key={sub}
-                style={[styles.subTabBtn, active && styles.subTabBtnActive]}
-                onPress={() => setTasksSubTab(sub)}
-              >
-                <Text style={[styles.subTabText, active && styles.subTabTextActive]}>
-                  {sub === "todos" ? "To-Dos" : "Reminders"}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-        {tasksSubTab === "todos" ? (
-          <TodosTab
-            todos={todos}
-            newTodo={newTodo}
-            busy={organizerBusy}
-            onChangeNewTodo={setNewTodo}
-            onAdd={() => {
-              if (!newTodo.trim()) {
-                setErrorMsg("Enter a task first.");
-                return;
-              }
-              void runOrganizerAction(
-                async () => {
-                  await createTodo(settings.serverUrl, settings.apiKey, newTodo.trim());
-                  setNewTodo("");
-                },
-                "Could not add to-do",
-                "Task added"
-              );
-            }}
-            onToggle={(item) =>
-              void runOrganizerAction(
-                () =>
-                  toggleTodo(settings.serverUrl, settings.apiKey, item.id, !item.done).then(
-                    () => undefined
-                  ),
-                "Could not update to-do",
-                item.done ? "Task reopened" : "Task completed"
-              )
-            }
-            onDelete={(id) =>
-              void runOrganizerAction(
-                () => deleteTodo(settings.serverUrl, settings.apiKey, id).then(() => undefined),
-                "Could not delete to-do",
-                "Task deleted"
-              )
-            }
-          />
-        ) : (
-          <RemindersTab
-            reminders={reminders}
-            busy={organizerBusy}
-            onToggle={(item) =>
-              void runOrganizerAction(
-                () =>
-                  toggleReminder(settings.serverUrl, settings.apiKey, item.id, !item.done).then(
-                    () => undefined
-                  ),
-                "Could not update reminder",
-                item.done ? "Reminder reopened" : "Reminder completed"
-              )
-            }
-            onDelete={(id) =>
-              void runOrganizerAction(
-                () => deleteReminder(settings.serverUrl, settings.apiKey, id).then(() => undefined),
-                "Could not delete reminder",
-                "Reminder deleted"
-              )
-            }
-          />
-        )}
-      </View>
-    );
+  async function handleReconnect(): Promise<void> {
+    showFeedback("Reconnecting to server...");
+    const ok = await refreshHealth(settings.serverUrl);
+    if (ok) {
+      await refreshOrganizerData(settings.serverUrl, settings.apiKey);
+      if (wsClientRef.current) {
+        await wsClientRef.current
+          .connect()
+          .then(() => setWsConnected(true))
+          .catch(() => setWsConnected(false));
+      }
+      showFeedback("Connected!");
+    }
   }
 
-  function renderMoreTab() {
-    return (
-      <View style={styles.tabBody}>
-        <View style={styles.subTabRow}>
-          {(["logs", "contacts"] as const).map((sub) => {
-            const active = moreSubTab === sub;
-            return (
-              <Pressable
-                key={sub}
-                style={[styles.subTabBtn, active && styles.subTabBtnActive]}
-                onPress={() => {
-                  setMoreSubTab(sub);
-                  if (sub === "logs" && logSource === "server" && connected) {
-                    void refreshServerLogs(settings.serverUrl, settings.apiKey);
-                  }
-                }}
-              >
-                <Text style={[styles.subTabText, active && styles.subTabTextActive]}>
-                  {sub === "logs" ? "Logs" : "Contacts"}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-        {moreSubTab === "logs" ? (
-          <LogsTab
-            source={logSource}
-            appLogs={appLogs}
-            serverLogs={serverLogs}
-            loading={loadingLogs}
-            onChangeSource={(src) => {
-              setLogSource(src);
-              if (src === "server" && connected) {
-                void refreshServerLogs(settings.serverUrl, settings.apiKey);
-              }
-            }}
-            onRefreshServer={() => void refreshServerLogs(settings.serverUrl, settings.apiKey)}
-            onClearAppLogs={() => setAppLogs([])}
-          />
-        ) : (
-          <ContactsTab
-            contacts={contacts}
-            contactName={contactName}
-            contactPhone={contactPhone}
-            busy={organizerBusy}
-            onChangeName={setContactName}
-            onChangePhone={setContactPhone}
-            onSave={() => {
-              if (!contactName.trim() || !contactPhone.trim()) {
-                setErrorMsg("Enter both name and phone number.");
-                return;
-              }
-              void runOrganizerAction(
-                async () => {
-                  await upsertContact(
-                    settings.serverUrl,
-                    settings.apiKey,
-                    contactName.trim(),
-                    contactPhone.trim()
-                  );
-                  setContactName("");
-                  setContactPhone("");
-                },
-                "Could not save contact",
-                "Contact saved"
-              );
-            }}
-            onDelete={(id) =>
-              void runOrganizerAction(
-                () => deleteContact(settings.serverUrl, settings.apiKey, id).then(() => undefined),
-                "Could not delete contact",
-                "Contact deleted"
-              )
-            }
-          />
-        )}
-      </View>
-    );
-  }
-
-  function renderActiveTab() {
-    if (tab === "tasks") {
-      return renderTasksTab();
+  function handleOpenModule(mod: HudModuleKey): void {
+    setActiveModule(mod);
+    if (connected) {
+      void refreshOrganizerData(settings.serverUrl, settings.apiKey);
+      if (mod === "logs" && logSource === "server") {
+        void refreshServerLogs(settings.serverUrl, settings.apiKey);
+      }
     }
-    if (tab === "expenses") {
-      return (
-        <ExpensesTab
-          expenses={expenses}
-          amount={expenseAmount}
-          description={expenseDesc}
-          busy={organizerBusy}
-          onChangeAmount={setExpenseAmount}
-          onChangeDescription={setExpenseDesc}
-          onAdd={() => {
-            const num = Number.parseFloat(expenseAmount);
-            if (!Number.isFinite(num) || num <= 0 || !expenseDesc.trim()) {
-              setErrorMsg("Enter a valid amount and item description.");
-              return;
-            }
-            void runOrganizerAction(
-              async () => {
-                await createExpense(settings.serverUrl, settings.apiKey, num, expenseDesc.trim());
-                setExpenseAmount("");
-                setExpenseDesc("");
-              },
-              "Could not add expense",
-              "Expense saved"
-            );
-          }}
-          onDelete={(id) =>
-            void runOrganizerAction(
-              () => deleteExpense(settings.serverUrl, settings.apiKey, id).then(() => undefined),
-              "Could not delete expense",
-              "Expense deleted"
-            )
-          }
-        />
-      );
-    }
-    if (tab === "studio") {
-      return (
-        <StudioTab
-          creations={creations}
-          filter={studioFilter}
-          busy={organizerBusy}
-          onChangeFilter={setStudioFilter}
-          onDelete={(id) =>
-            void runOrganizerAction(
-              () => deleteCreation(settings.serverUrl, settings.apiKey, id).then(() => undefined),
-              "Could not delete item",
-              "Creation deleted"
-            )
-          }
-        />
-      );
-    }
-    if (tab === "more") {
-      return renderMoreTab();
-    }
-    return (
-      <VoiceTab
-        assistantName={settings.assistantName}
-        history={history}
-        voiceState={voiceState}
-        liveMode={liveMode}
-        audioLevel={audioLevel}
-        liveTranscript={liveTranscript}
-        liveReply={liveReply}
-        speakingText={speakingText}
-        allowedLanguages={allowedLanguages}
-        languageMode={settings.languageMode}
-        onSelectLanguage={(mode) => void handleSelectLanguage(mode)}
-        onToggleLiveMode={() => void handleToggleLiveMode()}
-        onMicPress={() => void handleMicPress()}
-        onSendText={(txt) => void handleSendText(txt)}
-        onReplay={(b64, txt) => void handleReplay(b64, txt)}
-      />
-    );
   }
 
   return (
@@ -968,26 +791,29 @@ export default function App() {
         <View style={styles.header}>
           <View style={styles.headerLeft}>
             <Text style={styles.title} numberOfLines={1}>
-              {settings.assistantName}
+              {settings.assistantName.toUpperCase()} {"// OS"}
             </Text>
             <Text style={styles.subtitle} numberOfLines={1} ellipsizeMode="middle">
               {settings.serverUrl}
             </Text>
           </View>
           <View style={styles.headerRight}>
-            <View style={[styles.statusPill, getStatusPillStyle(connected)]}>
+            <Pressable
+              style={[styles.statusPill, getStatusPillStyle(connected)]}
+              onPress={() => void handleReconnect()}
+            >
               <Text style={styles.statusText}>{getStatusLabel(connected)}</Text>
-            </View>
+            </Pressable>
             <Pressable style={styles.settingsBtn} onPress={() => setSettingsOpen(true)}>
-              <Text style={styles.settingsBtnText}>Settings</Text>
+              <Text style={styles.settingsBtnText}>CFG</Text>
             </Pressable>
           </View>
         </View>
 
         {errorMsg ? (
-          <View style={styles.errorBanner}>
-            <Text style={styles.errorText}>{errorMsg}</Text>
-          </View>
+          <Pressable style={styles.errorBanner} onPress={() => void handleReconnect()}>
+            <Text style={styles.errorText}>{errorMsg} (Tap to retry)</Text>
+          </Pressable>
         ) : null}
 
         {feedbackMsg ? (
@@ -1007,34 +833,163 @@ export default function App() {
           />
         ) : null}
 
-        {renderActiveTab()}
-
-        <View style={styles.tabBar}>
-          {TABS.map(({ key, label, icon }) => {
-            const active = tab === key;
-            return (
-              <Pressable
-                key={key}
-                style={[styles.tabBtn, active && styles.tabBtnActive]}
-                onPress={() => {
-                  setTab(key);
-                  if (connected) {
-                    void refreshOrganizerData(settings.serverUrl, settings.apiKey);
-                    if (key === "more" && moreSubTab === "logs" && logSource === "server") {
-                      void refreshServerLogs(settings.serverUrl, settings.apiKey);
-                    }
-                  }
-                }}
-              >
-                <Text style={[styles.tabIcon, active && styles.tabIconActive]}>{icon}</Text>
-                <Text numberOfLines={1} style={[styles.tabText, active && styles.tabTextActive]}>
-                  {label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+        <VoiceTab
+          assistantName={settings.assistantName}
+          history={history}
+          voiceState={voiceState}
+          audioLevel={audioLevel}
+          liveTranscript={liveTranscript}
+          liveReply={liveReply}
+          speakingText={speakingText}
+          thinkingSteps={thinkingSteps}
+          streamBytesSent={streamBytesSent}
+          wsConnected={wsConnected}
+          onOpenModule={handleOpenModule}
+          onMicPress={() => void handleMicPress()}
+          onSendText={(txt) => void handleSendText(txt)}
+          onReplay={(b64, txt) => void handleReplay(b64, txt)}
+        />
       </KeyboardAvoidingView>
+
+      <HudDrawer
+        activeModule={activeModule}
+        busy={organizerBusy}
+        todos={todos}
+        newTodo={newTodo}
+        reminders={reminders}
+        expenses={expenses}
+        expenseAmount={expenseAmount}
+        expenseDesc={expenseDesc}
+        creations={creations}
+        studioFilter={studioFilter}
+        contacts={contacts}
+        contactName={contactName}
+        contactPhone={contactPhone}
+        appLogs={appLogs}
+        serverLogs={serverLogs}
+        logSource={logSource}
+        loadingLogs={loadingLogs}
+        onClose={() => setActiveModule(null)}
+        onChangeNewTodo={setNewTodo}
+        onAddTodo={() => {
+          if (!newTodo.trim()) {
+            setErrorMsg("Enter a task first.");
+            return;
+          }
+          void runOrganizerAction(
+            async () => {
+              await createTodo(settings.serverUrl, settings.apiKey, newTodo.trim());
+              setNewTodo("");
+            },
+            "Could not add to-do",
+            "Task added"
+          );
+        }}
+        onToggleTodo={(item) =>
+          void runOrganizerAction(
+            () =>
+              toggleTodo(settings.serverUrl, settings.apiKey, item.id, !item.done).then(
+                () => undefined
+              ),
+            "Could not update to-do",
+            item.done ? "Task reopened" : "Task completed"
+          )
+        }
+        onDeleteTodo={(id) =>
+          void runOrganizerAction(
+            () => deleteTodo(settings.serverUrl, settings.apiKey, id).then(() => undefined),
+            "Could not delete to-do",
+            "Task deleted"
+          )
+        }
+        onToggleReminder={(item) =>
+          void runOrganizerAction(
+            () =>
+              toggleReminder(settings.serverUrl, settings.apiKey, item.id, !item.done).then(
+                () => undefined
+              ),
+            "Could not update reminder",
+            item.done ? "Reminder reopened" : "Reminder completed"
+          )
+        }
+        onDeleteReminder={(id) =>
+          void runOrganizerAction(
+            () => deleteReminder(settings.serverUrl, settings.apiKey, id).then(() => undefined),
+            "Could not delete reminder",
+            "Reminder deleted"
+          )
+        }
+        onChangeExpenseAmount={setExpenseAmount}
+        onChangeExpenseDesc={setExpenseDesc}
+        onAddExpense={() => {
+          const num = Number.parseFloat(expenseAmount);
+          if (!Number.isFinite(num) || num <= 0 || !expenseDesc.trim()) {
+            setErrorMsg("Enter a valid amount and item description.");
+            return;
+          }
+          void runOrganizerAction(
+            async () => {
+              await createExpense(settings.serverUrl, settings.apiKey, num, expenseDesc.trim());
+              setExpenseAmount("");
+              setExpenseDesc("");
+            },
+            "Could not add expense",
+            "Expense saved"
+          );
+        }}
+        onDeleteExpense={(id) =>
+          void runOrganizerAction(
+            () => deleteExpense(settings.serverUrl, settings.apiKey, id).then(() => undefined),
+            "Could not delete expense",
+            "Expense deleted"
+          )
+        }
+        onChangeStudioFilter={setStudioFilter}
+        onDeleteCreation={(id) =>
+          void runOrganizerAction(
+            () => deleteCreation(settings.serverUrl, settings.apiKey, id).then(() => undefined),
+            "Could not delete item",
+            "Creation deleted"
+          )
+        }
+        onChangeContactName={setContactName}
+        onChangeContactPhone={setContactPhone}
+        onSaveContact={() => {
+          if (!contactName.trim() || !contactPhone.trim()) {
+            setErrorMsg("Enter both name and phone number.");
+            return;
+          }
+          void runOrganizerAction(
+            async () => {
+              await upsertContact(
+                settings.serverUrl,
+                settings.apiKey,
+                contactName.trim(),
+                contactPhone.trim()
+              );
+              setContactName("");
+              setContactPhone("");
+            },
+            "Could not save contact",
+            "Contact saved"
+          );
+        }}
+        onDeleteContact={(id) =>
+          void runOrganizerAction(
+            () => deleteContact(settings.serverUrl, settings.apiKey, id).then(() => undefined),
+            "Could not delete contact",
+            "Contact deleted"
+          )
+        }
+        onChangeLogSource={(src) => {
+          setLogSource(src);
+          if (src === "server" && connected) {
+            void refreshServerLogs(settings.serverUrl, settings.apiKey);
+          }
+        }}
+        onRefreshServerLogs={() => void refreshServerLogs(settings.serverUrl, settings.apiKey)}
+        onClearAppLogs={() => setAppLogs([])}
+      />
 
       <SettingsModal
         visible={settingsOpen}

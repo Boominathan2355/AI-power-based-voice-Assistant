@@ -10,7 +10,7 @@
     "splash": {
       "image": "./assets/icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#0d1117"
+      "backgroundColor": "#03090e"
     },
     "ios": {
       "bundleIdentifier": "com.boominathan.voiceassistant",
@@ -23,7 +23,7 @@
       "package": "com.boominathan.voiceassistant",
       "adaptiveIcon": {
         "foregroundImage": "./assets/icon.png",
-        "backgroundColor": "#0d1117"
+        "backgroundColor": "#03090e"
       },
       "permissions": [
         "android.permission.RECORD_AUDIO",

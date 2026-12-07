@@ -3,6 +3,7 @@ import type { AssistantAction, TurnResponse } from "../types";
 
 export interface WsTurnCallbacks {
   onStage?: (stage: "transcribing" | "thinking") => void;
+  onThinkingStep?: (step: string, detail: string) => void;
   onPartialTranscript?: (transcript: string, language: string) => void;
   onTranscript?: (transcript: string, language: string) => void;
   onReply?: (payload: {
@@ -11,12 +12,28 @@ export interface WsTurnCallbacks {
     action: AssistantAction | null;
     actions: AssistantAction[];
   }) => void;
+  onAudioChunk?: (audioBase64: string, text: string, index: number) => void;
 }
 
-export interface WsStreamingSession {
+export interface PersistentWsClient {
+  isConnected: () => boolean;
+  connect: () => Promise<void>;
+  startStream: (params: {
+    filename: string;
+    sessionId: string;
+    languageMode: string;
+    callbacks?: WsTurnCallbacks;
+  }) => Promise<void>;
   sendChunk: (audioBase64: string) => void;
-  finish: (finalAudioBase64?: string) => Promise<TurnResponse>;
-  abort: () => void;
+  finishStream: (finalAudioBase64?: string) => Promise<TurnResponse>;
+  sendFileTurn: (params: {
+    audioUri: string;
+    sessionId: string;
+    languageMode: string;
+    callbacks?: WsTurnCallbacks;
+  }) => Promise<TurnResponse>;
+  abortTurn: () => void;
+  close: () => void;
 }
 
 interface WsAccumulator {
@@ -26,6 +43,21 @@ interface WsAccumulator {
   reply: string;
   action: AssistantAction | null;
   actions: AssistantAction[];
+  firstChunkAudio: string | null;
+  chunkCount: number;
+}
+
+function emptyAccumulator(): WsAccumulator {
+  return {
+    transcript: "",
+    language: "en",
+    command: "unmatched",
+    reply: "",
+    action: null,
+    actions: [],
+    firstChunkAudio: null,
+    chunkCount: 0,
+  };
 }
 
 function readStr(value: unknown, fallback = ""): string {
@@ -63,6 +95,44 @@ function parseWsJson(
   }
 }
 
+function handleMediaEvent(
+  msgType: string,
+  msg: Record<string, unknown>,
+  acc: WsAccumulator,
+  callbacks: WsTurnCallbacks | undefined,
+  onComplete: (result: TurnResponse) => void
+): boolean {
+  if (msgType === "audio_chunk") {
+    const chunkB64 = readStr(msg.audio_base64);
+    if (chunkB64) {
+      acc.chunkCount += 1;
+      acc.firstChunkAudio ??= chunkB64;
+      const idx = typeof msg.index === "number" ? msg.index : 0;
+      callbacks?.onAudioChunk?.(chunkB64, readStr(msg.text), idx);
+    }
+    return true;
+  }
+  if (msgType === "audio") {
+    let finalAudio: string | null = null;
+    if (typeof msg.audio_base64 === "string") {
+      finalAudio = msg.audio_base64;
+    } else if (acc.chunkCount === 1) {
+      finalAudio = acc.firstChunkAudio;
+    }
+    onComplete({
+      transcript: acc.transcript,
+      language: acc.language,
+      command: acc.command,
+      reply: acc.reply,
+      action: acc.action,
+      actions: acc.actions,
+      audio_base64: finalAudio,
+    });
+    return true;
+  }
+  return false;
+}
+
 function processWsEvent(
   rawEventData: unknown,
   acc: WsAccumulator,
@@ -74,10 +144,15 @@ function processWsEvent(
   if (!msg) return;
 
   const msgType = readStr(msg.type);
+  if (msgType === "pong") return;
   if (msgType === "status") {
     if (msg.stage === "transcribing" || msg.stage === "thinking") {
       callbacks?.onStage?.(msg.stage);
     }
+    return;
+  }
+  if (msgType === "thinking_step") {
+    callbacks?.onThinkingStep?.(readStr(msg.step), readStr(msg.detail));
     return;
   }
   if (msgType === "partial_transcript") {
@@ -103,213 +178,194 @@ function processWsEvent(
     });
     return;
   }
-  if (msgType === "audio") {
-    onComplete({
-      transcript: acc.transcript,
-      language: acc.language,
-      command: acc.command,
-      reply: acc.reply,
-      action: acc.action,
-      actions: acc.actions,
-      audio_base64: typeof msg.audio_base64 === "string" ? msg.audio_base64 : null,
-    });
-    return;
-  }
+  if (handleMediaEvent(msgType, msg, acc, callbacks, onComplete)) return;
   if (msgType === "error") {
     onError(new Error(readStr(msg.detail, "WebSocket turn error")));
   }
 }
 
-export async function sendTurnViaWebSocket(
-  params: {
-    serverUrl: string;
-    apiKey: string;
-    audioUri: string;
-    sessionId: string;
-    languageMode: string;
-  },
-  callbacks?: WsTurnCallbacks
-): Promise<TurnResponse> {
-  const audioBase64 = await FileSystem.readAsStringAsync(params.audioUri, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
-  const filename = params.audioUri.split("/").pop() || "recording.m4a";
-  const wsUrl = toWebSocketUrl(params.serverUrl, params.apiKey);
+export function createPersistentWsClient(serverUrl: string, apiKey: string): PersistentWsClient {
+  const wsUrl = toWebSocketUrl(serverUrl, apiKey);
+  let ws: WebSocket | null = null;
+  let closedByOwner = false;
+  let connectPromise: Promise<void> | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
 
-  return new Promise<TurnResponse>((resolve, reject) => {
-    let settled = false;
-    const acc: WsAccumulator = {
-      transcript: "",
-      language: "en",
-      command: "unmatched",
-      reply: "",
-      action: null,
-      actions: [],
-    };
+  let activeCallbacks: WsTurnCallbacks | undefined;
+  let acc = emptyAccumulator();
+  let turnResolve: ((value: TurnResponse) => void) | null = null;
+  let turnReject: ((reason: Error) => void) | null = null;
+  let turnTimeout: ReturnType<typeof setTimeout> | null = null;
 
-    const ws = new WebSocket(wsUrl);
-    const timeoutId = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      ws.close();
-      reject(new Error("WebSocket turn timed out"));
-    }, 35000);
-
-    const fail = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutId);
-      ws.close();
-      reject(err);
-    };
-
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          type: "turn",
-          filename,
-          audio_base64: audioBase64,
-          include_audio: true,
-          session_id: params.sessionId,
-          language_mode: params.languageMode,
-        })
-      );
-    };
-
-    ws.onerror = () => fail(new Error("WebSocket connection failed"));
-    ws.onclose = (ev) => {
-      if (!settled) {
-        fail(new Error(ev.code === 4401 ? "Unauthorized (API key)" : "WebSocket closed"));
-      }
-    };
-
-    ws.onmessage = (event) => {
-      processWsEvent(
-        event.data,
-        acc,
-        callbacks,
-        (result) => {
-          settled = true;
-          clearTimeout(timeoutId);
-          ws.close();
-          resolve(result);
-        },
-        fail
-      );
-    };
-  });
-}
-
-export function openWsStreamingSession(
-  params: {
-    serverUrl: string;
-    apiKey: string;
-    filename: string;
-    sessionId: string;
-    languageMode: string;
-  },
-  callbacks?: WsTurnCallbacks
-): WsStreamingSession {
-  const wsUrl = toWebSocketUrl(params.serverUrl, params.apiKey);
-  const ws = new WebSocket(wsUrl);
-
-  let opened = false;
-  let settled = false;
-  const acc: WsAccumulator = {
-    transcript: "",
-    language: "en",
-    command: "unmatched",
-    reply: "",
-    action: null,
-    actions: [],
-  };
-  const pendingFrames: string[] = [];
-  let finishResolve: ((value: TurnResponse) => void) | null = null;
-  let finishReject: ((reason: Error) => void) | null = null;
-  let timeoutId: ReturnType<typeof setTimeout> | null = null;
-
-  const sendOrQueue = (payload: Record<string, unknown>) => {
-    const raw = JSON.stringify(payload);
-    if (opened && ws.readyState === WebSocket.OPEN) {
-      ws.send(raw);
-      return;
+  const clearTurnWaiters = () => {
+    if (turnTimeout) {
+      clearTimeout(turnTimeout);
+      turnTimeout = null;
     }
-    pendingFrames.push(raw);
+    turnResolve = null;
+    turnReject = null;
   };
 
-  const fail = (err: Error) => {
-    if (settled) return;
-    settled = true;
-    if (timeoutId) clearTimeout(timeoutId);
-    ws.close();
-    finishReject?.(err);
+  const failActiveTurn = (err: Error) => {
+    const rej = turnReject;
+    clearTurnWaiters();
+    rej?.(err);
   };
 
-  ws.onopen = () => {
-    opened = true;
-    ws.send(
-      JSON.stringify({
+  const stopPing = () => {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+  };
+
+  const connect = (): Promise<void> => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      return Promise.resolve();
+    }
+    if (connectPromise) {
+      return connectPromise;
+    }
+
+    connectPromise = new Promise<void>((resolve, reject) => {
+      const socket = new WebSocket(wsUrl);
+      let opened = false;
+      ws = socket;
+
+      const timer = setTimeout(() => {
+        if (!opened) {
+          socket.close();
+          connectPromise = null;
+          reject(new Error("WebSocket connect timed out"));
+        }
+      }, 6000);
+
+      socket.onopen = () => {
+        opened = true;
+        clearTimeout(timer);
+        connectPromise = null;
+        stopPing();
+        pingTimer = setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "ping" }));
+          }
+        }, 25000);
+        resolve();
+      };
+
+      socket.onerror = () => {
+        clearTimeout(timer);
+        if (!opened) {
+          connectPromise = null;
+          reject(new Error("WebSocket connection failed"));
+        }
+        failActiveTurn(new Error("WebSocket error"));
+      };
+
+      socket.onclose = (ev) => {
+        clearTimeout(timer);
+        stopPing();
+        if (ws === socket) {
+          ws = null;
+        }
+        connectPromise = null;
+        const msg = ev.code === 4401 ? "Unauthorized (API key)" : "WebSocket closed";
+        if (!opened) {
+          reject(new Error(msg));
+        }
+        failActiveTurn(new Error(msg));
+      };
+
+      socket.onmessage = (event) => {
+        processWsEvent(
+          event.data,
+          acc,
+          activeCallbacks,
+          (result) => {
+            const res = turnResolve;
+            clearTurnWaiters();
+            res?.(result);
+          },
+          failActiveTurn
+        );
+      };
+    });
+
+    return connectPromise;
+  };
+
+  const sendJson = (payload: Record<string, unknown>) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error("WebSocket is not connected");
+    }
+    ws.send(JSON.stringify(payload));
+  };
+
+  const awaitTurnCompletion = () =>
+    new Promise<TurnResponse>((resolve, reject) => {
+      clearTurnWaiters();
+      turnResolve = resolve;
+      turnReject = reject;
+      turnTimeout = setTimeout(() => failActiveTurn(new Error("WebSocket turn timed out")), 30000);
+    });
+
+  return {
+    isConnected: () => Boolean(ws && ws.readyState === WebSocket.OPEN),
+    connect: () => (closedByOwner ? Promise.reject(new Error("Client closed")) : connect()),
+    async startStream(params) {
+      await connect();
+      acc = emptyAccumulator();
+      activeCallbacks = params.callbacks;
+      sendJson({
         type: "start",
         filename: params.filename,
         include_audio: true,
         session_id: params.sessionId,
         language_mode: params.languageMode,
-      })
-    );
-    while (pendingFrames.length > 0 && ws.readyState === WebSocket.OPEN) {
-      const frame = pendingFrames.shift();
-      if (frame) ws.send(frame);
-    }
-  };
-
-  ws.onerror = () => fail(new Error("WebSocket stream failed"));
-  ws.onclose = (ev) => {
-    if (!settled && finishReject) {
-      fail(new Error(ev.code === 4401 ? "Unauthorized (API key)" : "WebSocket closed"));
-    }
-  };
-
-  ws.onmessage = (event) => {
-    processWsEvent(
-      event.data,
-      acc,
-      callbacks,
-      (result) => {
-        settled = true;
-        if (timeoutId) clearTimeout(timeoutId);
-        ws.close();
-        finishResolve?.(result);
-      },
-      fail
-    );
-  };
-
-  return {
-    sendChunk(audioBase64: string) {
-      if (!settled && audioBase64) {
-        sendOrQueue({ type: "chunk", audio_base64: audioBase64 });
-      }
-    },
-    finish(finalAudioBase64?: string) {
-      return new Promise<TurnResponse>((resolve, reject) => {
-        if (settled) {
-          reject(new Error("WebSocket stream already closed"));
-          return;
-        }
-        finishResolve = resolve;
-        finishReject = reject;
-        timeoutId = setTimeout(() => fail(new Error("WebSocket stream timed out")), 35000);
-        sendOrQueue(
-          finalAudioBase64
-            ? { type: "end", audio_base64: finalAudioBase64 }
-            : { type: "end" }
-        );
       });
     },
-    abort() {
-      settled = true;
-      if (timeoutId) clearTimeout(timeoutId);
-      ws.close();
+    sendChunk(audioBase64: string) {
+      if (audioBase64 && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "chunk", audio_base64: audioBase64 }));
+      }
+    },
+    async finishStream(finalAudioBase64?: string) {
+      await connect();
+      const promise = awaitTurnCompletion();
+      sendJson(
+        finalAudioBase64 ? { type: "end", audio_base64: finalAudioBase64 } : { type: "end" }
+      );
+      return promise;
+    },
+    async sendFileTurn(params) {
+      const audioBase64 = await FileSystem.readAsStringAsync(params.audioUri, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+      const filename = params.audioUri.split("/").pop() || "recording.m4a";
+      await connect();
+      acc = emptyAccumulator();
+      activeCallbacks = params.callbacks;
+      const promise = awaitTurnCompletion();
+      sendJson({
+        type: "turn",
+        filename,
+        audio_base64: audioBase64,
+        include_audio: true,
+        session_id: params.sessionId,
+        language_mode: params.languageMode,
+      });
+      return promise;
+    },
+    abortTurn() {
+      clearTurnWaiters();
+      activeCallbacks = undefined;
+    },
+    close() {
+      closedByOwner = true;
+      stopPing();
+      clearTurnWaiters();
+      ws?.close();
+      ws = null;
     },
   };
 }

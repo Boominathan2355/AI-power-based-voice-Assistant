@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hmac
 import io
+import logging
 import re
 import tempfile
 import time
@@ -253,6 +254,15 @@ def _verify_ws_api_key(websocket: WebSocket, expected_key: str | None) -> bool:
 
 
 _ERR_AUDIO_TOO_LARGE = "Audio exceeds size limit"
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+|\n+")
+
+
+def _split_tts_sentences(text: str) -> list[str]:
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    parts = [part.strip() for part in _SENTENCE_SPLIT_RE.split(cleaned) if part.strip()]
+    return parts or [cleaned]
 
 
 @dataclass
@@ -288,6 +298,13 @@ async def _finalize_ws_audio(
     await websocket.send_json(
         {"type": "transcript", "transcript": transcript, "language": language}
     )
+    await websocket.send_json(
+        {
+            "type": "thinking_step",
+            "step": "asr_done",
+            "detail": f'ASR ({language}): "{transcript[:80]}"' if transcript else "ASR: (silence)",
+        }
+    )
 
     await websocket.send_json({"type": "status", "stage": "thinking"})
     resolution = await asyncio.to_thread(
@@ -299,6 +316,13 @@ async def _finalize_ws_audio(
     actions_list = resolution.actions or ([resolution.action] if resolution.action else [])
     await websocket.send_json(
         {
+            "type": "thinking_step",
+            "step": "llm_done",
+            "detail": f"INTENT: {resolution.command} | ACTIONS: {len(actions_list)}",
+        }
+    )
+    await websocket.send_json(
+        {
             "type": "reply",
             "command": resolution.command,
             "reply": resolution.reply,
@@ -307,15 +331,33 @@ async def _finalize_ws_audio(
         }
     )
 
-    audio_b64: str | None = None
+    streamed_chunks = False
     if include_audio and resolution.reply:
-        wav_bytes = await asyncio.to_thread(
-            get_tts_service().synthesize_wav_bytes,
-            resolution.reply,
+        tts_svc = get_tts_service()
+        sentences = _split_tts_sentences(resolution.reply)
+        await websocket.send_json(
+            {
+                "type": "thinking_step",
+                "step": "tts_synth",
+                "detail": f"TTS: streaming {len(sentences)} chunk(s)",
+            }
         )
-        if wav_bytes:
-            audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
-    await websocket.send_json({"type": "audio", "audio_base64": audio_b64})
+        for idx, sentence in enumerate(sentences):
+            wav_bytes = await asyncio.to_thread(tts_svc.synthesize_wav_bytes, sentence)
+            if wav_bytes:
+                streamed_chunks = True
+                chunk_b64 = base64.b64encode(wav_bytes).decode("ascii")
+                await websocket.send_json(
+                    {
+                        "type": "audio_chunk",
+                        "index": idx,
+                        "text": sentence,
+                        "audio_base64": chunk_b64,
+                    }
+                )
+    await websocket.send_json(
+        {"type": "audio", "audio_base64": None, "streamed": streamed_chunks}
+    )
 
 
 async def _handle_ws_turn(
@@ -381,7 +423,7 @@ async def _handle_ws_stream_chunk(
         state.buffer.clear()
         return
     state.buffer.extend(chunk)
-    if state.transcribing_partial or len(state.buffer) < 2048:
+    if state.transcribing_partial or len(state.buffer) < 1536:
         return
     state.transcribing_partial = True
     try:
@@ -993,6 +1035,20 @@ def create_app(
     )
     log_buffer: deque[dict[str, str]] = deque(maxlen=_MAX_LOG_ENTRIES)
     _append_server_log(log_buffer, "INFO", "server_ready", f"llm={cfg.llm_provider}")
+
+    class _BufferLogHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                _append_server_log(
+                    log_buffer,
+                    record.levelname,
+                    record.name,
+                    self.format(record)[:240],
+                )
+
+    root_logger = logging.getLogger()
+    if not any(type(h).__name__ == "_BufferLogHandler" for h in root_logger.handlers):
+        root_logger.addHandler(_BufferLogHandler())
     app = FastAPI(
         title="Voice Assistant Mobile API",
         version="0.2.0",

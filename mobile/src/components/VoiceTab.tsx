@@ -1,58 +1,136 @@
-import React, { useState } from "react";
-import { ActivityIndicator, FlatList, Pressable, Text, TextInput, View } from "react-native";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Animated,
+  Easing,
+  FlatList,
+  Pressable,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 
 import { styles } from "../styles";
-import type { ConversationEntry, LanguageMode } from "../types";
+import type { ConversationEntry } from "../types";
 
 export type VoiceState = "idle" | "recording" | "processing" | "speaking";
+export type HudModuleKey = "tasks" | "expenses" | "studio" | "contacts" | "logs";
 
-const LANGUAGE_LABELS: Record<LanguageMode, string> = {
-  auto: "Auto",
-  english: "English",
-  tamil: "Tamil",
-  thanglish: "Thanglish",
-};
-
-function getMicLabel(voiceState: VoiceState, liveMode: boolean): string {
-  if (voiceState === "recording") {
-    return liveMode ? "Listening Live (Tap to Pause)" : "Tap to Stop";
-  }
-  if (voiceState === "processing") return "Thinking...";
-  if (voiceState === "speaking") return "Speaking...";
-  return liveMode ? "Tap to Start Live" : "Tap to Speak";
+export interface ThinkingStepItem {
+  step: string;
+  detail: string;
 }
 
-function resolveLiveUserStatus(
-  liveTranscript: string | null,
+function getCoreAppearance(
   voiceState: VoiceState,
-  audioLevel: number
-): string | null {
-  if (liveTranscript) return liveTranscript;
+  assistantName: string
+): { tag: string; label: string; color: string; glow: string } {
   if (voiceState === "recording") {
-    return audioLevel > 0.25 ? "Speaking..." : "Listening for your voice...";
+    return {
+      tag: "HUMAN // RX",
+      label: "LISTENING",
+      color: "#00ff9c",
+      glow: "rgba(0, 255, 156, 0.18)",
+    };
   }
-  if (voiceState === "processing") return "Transcribing & thinking...";
-  return null;
+  if (voiceState === "processing") {
+    return {
+      tag: "NEURAL // TX",
+      label: "THINKING",
+      color: "#f59e0b",
+      glow: "rgba(245, 158, 11, 0.18)",
+    };
+  }
+  if (voiceState === "speaking") {
+    return {
+      tag: `${assistantName.toUpperCase()} // TX`,
+      label: "INTERRUPT",
+      color: "#00e5ff",
+      glow: "rgba(0, 229, 255, 0.22)",
+    };
+  }
+  return {
+    tag: "STANDBY",
+    label: "TAP TO SPEAK",
+    color: "#38bdf8",
+    glow: "rgba(0, 229, 255, 0.1)",
+  };
 }
 
-function LiveTurnHeader(
-  props: Readonly<{ liveUserStatus: string | null; liveReply: string | null }>
+function LiveStreamOverlay(
+  props: Readonly<{
+    assistantName: string;
+    voiceState: VoiceState;
+    liveTranscript: string | null;
+    liveReply: string | null;
+    speakingText: string | null;
+    thinkingSteps: ThinkingStepItem[];
+    streamBytesSent: number;
+  }>
 ) {
-  if (!props.liveUserStatus && !props.liveReply) return null;
+  if (props.voiceState === "recording") {
+    const kb = (props.streamBytesSent / 1024).toFixed(1);
+    return (
+      <View style={[styles.hudStreamBox, styles.hudStreamBoxHuman]}>
+        <View style={styles.hudStreamHeader}>
+          <Text style={[styles.hudStreamTitle, { color: "#00ff9c" }]}>
+            &gt; YOU (LIVE STREAM)
+          </Text>
+          <Text style={styles.hudStreamMeta}>
+            {props.streamBytesSent > 0 ? `TX ${kb} KB -> WS` : "VAD 500ms READY"}
+          </Text>
+        </View>
+        <Text style={styles.hudStreamBody}>
+          {props.liveTranscript || "Listening... speak naturally, auto-sends on pause."}
+        </Text>
+      </View>
+    );
+  }
+
+  if (props.voiceState === "processing") {
+    return (
+      <View style={[styles.hudStreamBox, styles.hudStreamBoxThink]}>
+        <View style={styles.hudStreamHeader}>
+          <Text style={[styles.hudStreamTitle, { color: "#fcd34d" }]}>
+            &gt; THINKING // LIVE PIPELINE
+          </Text>
+          <Text style={styles.hudStreamMeta}>AUTO-LANG</Text>
+        </View>
+        {props.liveTranscript ? (
+          <Text style={styles.hudStreamBody}>{props.liveTranscript}</Text>
+        ) : null}
+        {props.thinkingSteps.length > 0 ? (
+          props.thinkingSteps.map((item, idx) => (
+            <Text key={`${item.step}-${idx}`} style={styles.hudStepLine}>
+              [OK] {item.detail}
+            </Text>
+          ))
+        ) : (
+          <Text style={styles.hudStepLine}>[..] ASR_DECODE -&gt; LLM_REASONING...</Text>
+        )}
+      </View>
+    );
+  }
+
+  if (props.voiceState === "speaking" || props.liveReply || props.speakingText) {
+    const text = props.speakingText || props.liveReply || "";
+    return (
+      <View style={[styles.hudStreamBox, styles.hudStreamBoxAi]}>
+        <View style={styles.hudStreamHeader}>
+          <Text style={[styles.hudStreamTitle, { color: "#67e8f9" }]}>
+            &gt; {props.assistantName.toUpperCase()} (SPEAKING)
+          </Text>
+          <Text style={styles.hudStreamMeta}>STREAM TTS</Text>
+        </View>
+        <Text style={styles.hudStreamBody}>{text}</Text>
+      </View>
+    );
+  }
+
   return (
-    <View style={styles.turnGroup}>
-      {props.liveUserStatus ? (
-        <View style={styles.userBubble}>
-          <Text style={styles.userBubbleLabel}>You (live)</Text>
-          <Text style={styles.userBubbleText}>{props.liveUserStatus}</Text>
-        </View>
-      ) : null}
-      {props.liveReply ? (
-        <View style={styles.assistantBubble}>
-          <Text style={styles.badge}>LIVE REPLY</Text>
-          <Text style={[styles.replyText, { marginTop: 4 }]}>{props.liveReply}</Text>
-        </View>
-      ) : null}
+    <View style={styles.hudStreamBox}>
+      <Text style={[styles.hudStreamMeta, { textAlign: "center" }]}>
+        [ TAP CORE TO START VOICE · AUTO-LANG BY LLM ]
+      </Text>
     </View>
   );
 }
@@ -62,22 +140,56 @@ export function VoiceTab(
     assistantName: string;
     history: ConversationEntry[];
     voiceState: VoiceState;
-    liveMode: boolean;
     audioLevel: number;
     liveTranscript: string | null;
-  liveReply: string | null;
-  speakingText: string | null;
-    allowedLanguages: readonly LanguageMode[];
-    languageMode: LanguageMode;
-    onSelectLanguage: (mode: LanguageMode) => void;
-    onToggleLiveMode: () => void;
+    liveReply: string | null;
+    speakingText: string | null;
+    thinkingSteps: ThinkingStepItem[];
+    streamBytesSent: number;
+    wsConnected: boolean;
+    onOpenModule: (module: HudModuleKey) => void;
     onMicPress: () => void;
     onSendText: (text: string) => void;
     onReplay: (audioBase64: string, replyText: string) => void;
   }>
 ) {
   const [draftText, setDraftText] = useState("");
+  const spinAnim = useRef(new Animated.Value(0)).current;
+  const pulseAnim = useRef(new Animated.Value(1)).current;
+
   const isBusy = props.voiceState === "processing" || props.voiceState === "speaking";
+  const core = getCoreAppearance(props.voiceState, props.assistantName);
+  const meterWidthPct = `${Math.round(Math.max(0.06, props.audioLevel) * 100)}%` as const;
+
+  useEffect(() => {
+    const duration = props.voiceState === "processing" ? 2600 : 9000;
+    const spinLoop = Animated.loop(
+      Animated.timing(spinAnim, {
+        toValue: 1,
+        duration,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      })
+    );
+    spinLoop.start();
+    return () => spinLoop.stop();
+  }, [props.voiceState, spinAnim]);
+
+  useEffect(() => {
+    const targetScale =
+      props.voiceState === "recording" ? 1 + Math.min(0.14, props.audioLevel * 0.16) : 1;
+    Animated.spring(pulseAnim, {
+      toValue: targetScale,
+      useNativeDriver: true,
+      speed: 24,
+      bounciness: 4,
+    }).start();
+  }, [props.audioLevel, props.voiceState, pulseAnim]);
+
+  const rotate = spinAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: ["0deg", "360deg"],
+  });
 
   function handleSubmit() {
     const clean = draftText.trim();
@@ -86,40 +198,79 @@ export function VoiceTab(
     props.onSendText(clean);
   }
 
-  const meterWidthPct = `${Math.round(Math.max(0.06, props.audioLevel) * 100)}%` as const;
-  const liveUserStatus = resolveLiveUserStatus(
-    props.liveTranscript,
-    props.voiceState,
-    props.audioLevel
-  );
-
   return (
-    <>
+    <View style={styles.hudRoot}>
+      <View style={styles.hudChipRow}>
+        {(
+          [
+            ["tasks", "TASKS"],
+            ["expenses", "SPEND"],
+            ["studio", "STUDIO"],
+            ["contacts", "PEOPLE"],
+            ["logs", "LOGS"],
+          ] as const
+        ).map(([key, label]) => (
+          <Pressable
+            key={key}
+            style={styles.hudChip}
+            onPress={() => props.onOpenModule(key)}
+          >
+            <Text style={styles.hudChipText}>{label}</Text>
+          </Pressable>
+        ))}
+      </View>
+
+      <View style={styles.hudCoreWrap}>
+        <Pressable
+          onPress={props.onMicPress}
+          disabled={props.voiceState === "processing"}
+        >
+          <Animated.View
+            style={[
+              styles.hudCoreOuter,
+              { borderColor: core.color, transform: [{ rotate }, { scale: pulseAnim }] },
+            ]}
+          >
+            <View style={[styles.hudCoreMid, { borderColor: core.color }]}>
+              <View
+                style={[
+                  styles.hudCoreInner,
+                  { borderColor: core.color, backgroundColor: core.glow },
+                ]}
+              >
+                <Text style={[styles.hudCoreTag, { color: core.color }]}>{core.tag}</Text>
+                <Text style={styles.hudCoreLabel}>{core.label}</Text>
+              </View>
+            </View>
+          </Animated.View>
+        </Pressable>
+      </View>
+
+      <LiveStreamOverlay
+        assistantName={props.assistantName}
+        voiceState={props.voiceState}
+        liveTranscript={props.liveTranscript}
+        liveReply={props.liveReply}
+        speakingText={props.speakingText}
+        thinkingSteps={props.thinkingSteps}
+        streamBytesSent={props.streamBytesSent}
+      />
+
       <FlatList
+        style={styles.hudHistoryWrap}
         data={props.history}
         keyExtractor={(item) => item.id}
-        contentContainerStyle={styles.listContent}
-        ListHeaderComponent={
-          <LiveTurnHeader liveUserStatus={liveUserStatus} liveReply={props.liveReply} />
-        }
-        ListEmptyComponent={
-          <View style={styles.emptyState}>
-            <Text style={styles.emptyTitle}>Ready to listen</Text>
-            <Text style={styles.emptyText}>
-              Turn on Live Mode for hands-free speaking (auto-sends when you pause), or tap the mic.
-            </Text>
-          </View>
-        }
         renderItem={({ item }) => (
           <View style={styles.turnGroup}>
             <View style={styles.userBubble}>
-              <Text style={styles.userBubbleLabel}>You spoke</Text>
+              <Text style={styles.userBubbleLabel}>YOU // {item.createdAt}</Text>
               <Text style={styles.userBubbleText}>{item.transcript}</Text>
             </View>
             <View style={styles.assistantBubble}>
               <View style={styles.cardTop}>
-                <Text style={styles.badge}>{item.command}</Text>
-                <Text style={styles.timestamp}>{item.createdAt}</Text>
+                <Text style={styles.badge}>
+                  {props.assistantName} // {item.command}
+                </Text>
               </View>
               <Text style={styles.replyText}>{item.reply}</Text>
               {item.audioBase64 ? (
@@ -127,7 +278,7 @@ export function VoiceTab(
                   style={styles.replayBtn}
                   onPress={() => props.onReplay(item.audioBase64!, item.reply)}
                 >
-                  <Text style={styles.replayText}>Replay Audio</Text>
+                  <Text style={styles.replayText}>REPLAY</Text>
                 </Pressable>
               ) : null}
             </View>
@@ -135,41 +286,11 @@ export function VoiceTab(
         )}
       />
 
-      {props.voiceState === "speaking" && props.speakingText ? (
-        <View style={styles.liveBanner}>
-          <Text style={styles.liveBannerLabel}>{props.assistantName} is speaking</Text>
-          <Text style={styles.liveBannerText}>{props.speakingText}</Text>
-        </View>
-      ) : null}
-
-      <View style={styles.micFooter}>
-        <View style={styles.liveRow}>
-          {props.allowedLanguages.map((mode) => (
-            <Pressable
-              key={mode}
-              style={[
-                styles.liveToggle,
-                { flex: 1, alignItems: "center", paddingHorizontal: 4 },
-                props.languageMode === mode && styles.liveToggleOn,
-              ]}
-              onPress={() => props.onSelectLanguage(mode)}
-            >
-              <Text style={styles.liveToggleText} numberOfLines={1}>
-                {LANGUAGE_LABELS[mode]}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-
-        <View style={styles.liveRow}>
-          <Pressable
-            style={[styles.liveToggle, props.liveMode && styles.liveToggleOn]}
-            onPress={props.onToggleLiveMode}
-          >
-            <Text style={styles.liveToggleText}>
-              {props.liveMode ? "Live: ON" : "Live: OFF"}
-            </Text>
-          </Pressable>
+      <View style={styles.hudFooter}>
+        <View style={styles.hudTelemetryLine}>
+          <Text style={styles.hudTelemetryText}>
+            WS: {props.wsConnected ? "PERSISTENT" : "STANDBY"} · LANG: AUTO
+          </Text>
           <View style={styles.meterTrack}>
             <View
               style={[
@@ -179,14 +300,13 @@ export function VoiceTab(
             />
           </View>
         </View>
-
         <View style={styles.composerRow}>
           <TextInput
             style={styles.composerInput}
             value={draftText}
             onChangeText={setDraftText}
-            placeholder="Or type a command / question..."
-            placeholderTextColor="#6e7681"
+            placeholder="> type command or tap core..."
+            placeholderTextColor="rgba(103, 232, 249, 0.4)"
             returnKeyType="send"
             onSubmitEditing={handleSubmit}
             editable={!isBusy && props.voiceState !== "recording"}
@@ -197,26 +317,11 @@ export function VoiceTab(
             disabled={!draftText.trim() || isBusy || props.voiceState === "recording"}
           >
             <Text style={styles.modalBtnText}>
-              {props.voiceState === "processing" ? "Sending..." : "Send"}
+              {props.voiceState === "processing" ? "..." : "EXEC"}
             </Text>
           </Pressable>
         </View>
-
-        <Pressable
-          style={[
-            styles.micButton,
-            props.voiceState === "recording" && styles.micRecording,
-            isBusy && styles.micBusy,
-          ]}
-          onPress={props.onMicPress}
-          disabled={isBusy}
-        >
-          {props.voiceState === "processing" ? (
-            <ActivityIndicator color="#fff" size="small" />
-          ) : null}
-          <Text style={styles.micText}>{getMicLabel(props.voiceState, props.liveMode)}</Text>
-        </Pressable>
       </View>
-    </>
+    </View>
   );
 }
